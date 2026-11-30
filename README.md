@@ -5,7 +5,7 @@ A dual-engine platform for acoustic pipe inspection, integrating MATLAB hardware
 | Engine | Primary Scope | Core Interfaces |
 | :--- | :--- | :--- |
 | **MATLAB** | Hardware recording, onset alignment, Hilbert envelope, STFT feature extraction, `.fig` visualization | `record_acoustic_sample`, `main`, `AudioAnalyzer` |
-| **Python** | Dual-domain feature extraction, sediment classification, calibrated blockage regression | `acoustic_blockage_ml_pipeline.ipynb` |
+| **Python** | Unified ML database generation, spectrogram stitching, sediment classification, calibrated blockage regression | `build_database.py`, `acoustic_blockage_ml_pipeline.ipynb` |
 
 ---
 
@@ -15,6 +15,7 @@ A dual-engine platform for acoustic pipe inspection, integrating MATLAB hardware
   - [MATLAB Search Path](#2-matlab-search-path-setup)
 - [MATLAB Workflow: Hardware Acquisition & Signal Processing](#matlab-workflow-hardware-acquisition--signal-processing)
 - [Python Workflow: Physics-Guided Machine Learning](#python-workflow-physics-guided-machine-learning)
+- [Unified ML & Spectrogram Database (`database/`)](#unified-ml--spectrogram-database-database)
 - [Directory Structure](#directory-structure)
 - [Data Schemas](#data-schemas)
 - [Acoustic Physics Reference](#acoustic-physics-reference)
@@ -104,6 +105,55 @@ flowchart LR
 
 ---
 
+## Unified ML & Spectrogram Database (`database/`)
+
+[`build_database.py`](build_database.py) consolidates selected trial folders from `logged/` into two machine-learning-ready databases inside [`database/`](database/), with all zero/silence rows (`Step_ID == 0`) strictly removed.
+
+### Generating or Updating the Database
+```powershell
+# Default: structured 2026-11-08 dataset (Baseline + exp-01 + exp-02 -> 19 files)
+.venv\Scripts\python.exe build_database.py
+
+# Interactive folder picker (select any combination of folders inside logged/)
+.venv\Scripts\python.exe build_database.py --interactive
+
+# Explicit folder list and optional baseline override
+.venv\Scripts\python.exe build_database.py --folders 2026-11-08-baseline 2026-11-08-exp-01-sediment-type 2026-11-08-exp-02-sediment-area
+```
+
+### 1. Tabular Database (`database/tabular/acoustic_dataset.csv`)
+Each row represents **1 active frequency step of 1 repeat** (`19 files × 10 repeats × 16 steps = 3,040 rows`; all `Step_ID == 0` silence rows deleted). When training tabular models, always split train/test folds using `GroupKFold` grouped by `sample_id` to prevent repeat-level data leakage.
+
+| Column Header | Type | How It Is Derived (Physical & Signal Origin) |
+| :--- | :--- | :--- |
+| `sample_id` | Metadata | Base filename of the recording in `logged/` (grouping key for leak-free `GroupKFold`). |
+| `trial_folder` | Metadata | Source experiment folder under `logged/`. |
+| `repeat_id` | Metadata | Repeat index ($1 \dots N$) corresponding to column `Amp_1..Amp_N` in the raw CSV. |
+| `amplitude_rms` | Numerical | Root-mean-square acoustic energy over the active burst samples (`Step_ID == k`): $\sqrt{\frac{1}{L}\sum_{n=1}^{L} s_r[n]^2}$. |
+| `amplitude_peak` | Numerical | Maximum instantaneous magnitude over the active burst samples: $\max_n |s_r[n]|$. |
+| `delta_amplitude_db` | Numerical | Baseline-normalized step energy ratio in decibels: $20 \log_{10}\!\left(\text{RMS}_{\text{test}}(f_k) / \text{RMS}_{\text{base}}(f_k)\right)$, canceling speaker/mic gain drift. |
+| `fft_amplitude` | Numerical | Peak single-sided Hann-windowed FFT magnitude inside the step echo window (`[onset - 15 ms, end + 35 ms]`, zero-padded to $N_{\text{FFT}} = 8192$) over the duct passband ($150\text{--}2200\text{ Hz}$). |
+| `frequency_step_hz` | Numerical | Nominal discrete excitation frequency of the step ($300, 400, \dots, 1800\text{ Hz}$) from `Freq_Input`. |
+| `fft_peak_freq_hz` | Numerical | Continuous frequency (Hz) corresponding to `fft_amplitude` ($\approx 5.38\text{ Hz}$ bin spacing), capturing frequency shifts and duct resonance pull. |
+| `position_tof_m` | Numerical | Automated Time-of-Flight obstacle distance $x = \frac{c \cdot t_{\text{edge}}}{2}$ ($c = 346.0\text{ m/s}$), measured at the $45\%$ leading edge of the baseline-subtracted Hilbert envelope $\Delta E(t) = |H\{s_{\text{test}}\}| - |H\{s_{\text{base}}\}|$ averaged across high-SNR steps ($900\text{--}1800\text{ Hz}$). Validated against rig ground truth (median error $4.96\text{ cm}$). Set to `0.0` for clean baseline. |
+| `position_true_m` | Numerical | Tape-measured physical obstacle distance along the pipe (`Front = 0.52 m`, `Middle = 1.04 m`, `Rear = 1.64 m`, `Baseline = 0.00 m`) kept as a reality-validation reference (drop before training generalizable models). |
+| `sediment_type` | Categorical | Material class parsed from sample metadata (`Baseline`, `Clay`, `Stone`, `Leaf`). |
+| `blockage_percent` | Categorical | Cross-sectional pipe blockage class parsed from sample metadata (`0%`, `25%`, `50%`, `75%`, `100%`). |
+
+### 2. Raw Unscreened Tabular Database (`database/tabular_raw/acoustic_dataset_raw.csv`)
+Retains **every raw time-series sample** where `Step_ID > 0` without per-step RMS/peak summarization (`19 files × 1,760 active samples = 33,440 rows`; all `Step_ID == 0` silence rows removed):
+- **`time_s`**: Exact aligned sample timestamp (s) from `logged/*.csv`.
+- **`amplitude`**: Instantaneous ensemble-averaged sound pressure (`Amp_Avg`) at `time_s`.
+- **`delta_amplitude`**: Sample-by-sample difference against the clean pipe baseline (`Amp_Avg_test - Amp_Avg_baseline`).
+- **`fft_amplitude`**, **`frequency_step_hz`**, **`fft_peak_freq_hz`**, **`position_tof_m`**, **`position_true_m`**, **`sediment_type`**, **`blockage_percent`**: Same physical definitions as above, attached to each active sample of its parent step.
+
+### 3. Spectrogram Database (`database/spectrogram/`)
+Provides a continuous time-frequency representation for CNN/vision models without dead silence gaps:
+- **`images/<sample_id>_rep<r>.png`** (`190` axis-free `320×224` PNGs): For each repeat, each step's $50\text{ ms}$ echo window (`[onset - 5 ms, onset + 45 ms]`) is stitched sequentially across all 16 steps into a continuous $0.80\text{ s}$ waveform, transformed via Hann-windowed STFT (`nperseg=1024`, `noverlap=896`, `nfft=2048`), cropped to $0\text{--}2500\text{ Hz}$, and rendered on a fixed global `[-60, 0] dB` scale.
+- **`spectrogram_index.csv`**: Manifest mapping each `image_path` to `sample_id`, `trial_folder`, `repeat_id`, `position_tof_m`, `position_true_m`, `sediment_type`, and `blockage_percent`.
+
+---
+
 ## Directory Structure
 
 ```text
@@ -121,10 +171,16 @@ FRA362-Acoustic-Wave-Analyze-System/
 │   └── generate_sound_input.m                    <-- Excitation audio generator
 │
 ├── startup.m                                     <-- Auto-initializes search path to MATLAB-script/
+├── build_database.py                             <-- Unified ML tabular & stitched spectrogram database builder
 ├── acoustic_blockage_ml_pipeline.ipynb           <-- Interactive Jupyter machine learning pipeline
 ├── requirements.txt                              <-- Python package dependencies
 ├── setup_env.ps1 / .bat / .sh                    <-- Automated virtual environment setup scripts
 ├── CONTEXT.md / README.md                        <-- System specifications and primary documentation
+│
+├── database/                                     <-- Unified ML-ready datasets generated by build_database.py
+│   ├── tabular/acoustic_dataset.csv              <-- Step-per-repeat tabular dataset (zero silence rows removed)
+│   ├── tabular_raw/acoustic_dataset_raw.csv      <-- Unscreened raw time-sample dataset (Step_ID > 0 only)
+│   └── spectrogram/                              <-- Stitched 16-step PNG spectrograms + spectrogram_index.csv
 │
 ├── docs/                                         <-- Technical documentation and reference assets
 │   ├── markdown-file/                            <-- Extended markdown guides & physics derivations

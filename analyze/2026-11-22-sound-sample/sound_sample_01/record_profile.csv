@@ -1,0 +1,10 @@
+Metric,Value,Unit,Criteria,Status
+Num_Repeats,10,repeats,"N >= 5 recommended",PASS
+CV_Range_pct,0.11 - 34.96 (Span: 34.85),%,"Max CV <= 5.5% (Pass), <= 10.0% (Usable)",FAIL
+STDEV_Range_dB,0.38 - 14.88 (Span: 14.50),dB,"Max SD <= 0.50 dB (Pass), <= 1.00 dB (Usable)",FAIL
+Repeat_Span_Range_dB,1.19 - 47.44,dB (Max-Min),"Max-Min spread across repeats",FAIL
+Valid_Freq_Steps,6 / 14,steps,"All 16 frequencies <= 5.5% CV",FAIL
+Max_Peak_Amplitude,0.5964,normalized (0-1),"Peak < 0.98 (No clipping)",PASS
+Clipping_Sample_Count,0,samples,"0 samples (Pass)",PASS
+Total_Duration_s,6.622,seconds,">= 5.0 s",PASS
+Data_Quality_Verdict,GRADE_C_NOISY_RE_RECORD,category,"Grade A / B valid for analysis",RE_RECORD

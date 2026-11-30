@@ -514,10 +514,12 @@ classdef AudioAnalyzer < handle
             freqInputCol = zeros(M, 1);
 
             for k = 1:length(stepOnsets)
-                idx1 = max(1, min(M, stepOnsets(k)));
-                idx2 = max(idx1, min(M, stepEnds(k)));
-                stepIDCol(idx1:idx2)    = k;
-                freqInputCol(idx1:idx2) = stepFreqs(k);
+                if stepOnsets(k) > 0 && stepEnds(k) >= stepOnsets(k)
+                    idx1 = max(1, min(M, stepOnsets(k)));
+                    idx2 = max(idx1, min(M, stepEnds(k)));
+                    stepIDCol(idx1:idx2)    = k;
+                    freqInputCol(idx1:idx2) = stepFreqs(k);
+                end
             end
 
             % Prepare Repeat Matrix [M x N]
@@ -1161,11 +1163,17 @@ classdef AudioAnalyzer < handle
                 t1 = sched.relOnsets(k);
                 t2 = t1 + sched.toneDurs(k);
 
-                idx1 = idxZero + round(t1 * fs);
-                idx2 = idxZero + round(t2 * fs) - 1;
+                i1 = idxZero + round(t1 * fs);
+                i2 = idxZero + round(t2 * fs) - 1;
 
-                idx1 = max(1, min(M, idx1));
-                idx2 = max(idx1, min(M, idx2));
+                if i1 > M
+                    % Step falls past the recorded audio buffer
+                    idx1 = 0;
+                    idx2 = 0;
+                else
+                    idx1 = max(1, i1);
+                    idx2 = min(M, max(idx1, i2));
+                end
 
                 stepOnsets(k) = idx1;
                 stepEnds(k)   = idx2;
@@ -1445,7 +1453,20 @@ classdef AudioAnalyzer < handle
                 end
             end
 
-            maxLag = min(length(envNorm) - 1, round(3.0 * fsCoarse));
+            % Robust first-burst bound: Step 1 cannot start after the first acoustic sound in the duct
+            nPre = max(1, round(0.20 * fs));
+            noiseFloor = median(env(1:nPre)) + 1e-6;
+            peakSig = max(env);
+            threshBurst = max(4.0 * noiseFloor, 0.04 * peakSig);
+            firstBurstIdx = find(env > threshBurst, 1, 'first');
+            if ~isempty(firstBurstIdx)
+                tFirstBurst = (firstBurstIdx - 1) / fs;
+                maxLagSec = min(3.0, tFirstBurst + 0.10);
+            else
+                maxLagSec = 1.5;
+            end
+
+            maxLag = min(length(envNorm) - 1, round(maxLagSec * fsCoarse));
             bestScore = -inf;
             bestLag = 0;
 
@@ -1454,7 +1475,8 @@ classdef AudioAnalyzer < handle
                 if segLen < round(0.25 * nComb)
                     break;
                 end
-                sc = sum(envNorm(lag+1 : lag+segLen) .* combTemplate(1:segLen)) / segLen;
+                % Normalize by nComb so truncated end segments cannot game the denominator
+                sc = sum(envNorm(lag+1 : lag+segLen) .* combTemplate(1:segLen)) / nComb;
                 if sc > bestScore
                     bestScore = sc;
                     bestLag = lag;
