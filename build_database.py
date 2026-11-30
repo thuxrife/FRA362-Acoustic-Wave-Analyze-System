@@ -86,20 +86,24 @@ def parse_sample_metadata(sample_name: str, trial_folder: str) -> dict:
         else:
             blockage_percent = "Unknown"
 
-    # 3. Ground truth position (meters)
+    # 3. Ground truth position (meters + categorical label)
     if sediment_type == "Baseline":
         position_true_m = 0.0
+        position_label = "Baseline"
     else:
         position_true_m = np.nan
+        position_label = "Unknown"
         for key, dist in POSITION_MAP_M.items():
             if key in name_l:
                 position_true_m = dist
+                position_label = "Rear" if key == "back" else key.capitalize()
                 break
 
     return {
         "sediment_type": sediment_type,
         "blockage_percent": blockage_percent,
         "position_true_m": position_true_m,
+        "position_label": position_label,
     }
 
 
@@ -450,6 +454,7 @@ def build_databases(folders: list, baseline_path: str, out_root: str) -> None:
                 "fft_peak_freq_hz": round(fft_freq_s, 2),
                 "position_tof_m": sample_tof_m,
                 "position_true_m": meta["position_true_m"],
+                "position_label": meta["position_label"],
                 "sediment_type": meta["sediment_type"],
                 "blockage_percent": meta["blockage_percent"],
             }))
@@ -492,6 +497,7 @@ def build_databases(folders: list, baseline_path: str, out_root: str) -> None:
                     "fft_peak_freq_hz": round(fft_peak_freq, 2),
                     "position_tof_m": rep_tof_m,
                     "position_true_m": meta["position_true_m"],
+                    "position_label": meta["position_label"],
                     "sediment_type": meta["sediment_type"],
                     "blockage_percent": meta["blockage_percent"],
                 })
@@ -508,6 +514,7 @@ def build_databases(folders: list, baseline_path: str, out_root: str) -> None:
                 "repeat_id": r_idx,
                 "position_tof_m": rep_tof_m,
                 "position_true_m": meta["position_true_m"],
+                "position_label": meta["position_label"],
                 "sediment_type": meta["sediment_type"],
                 "blockage_percent": meta["blockage_percent"],
             })
