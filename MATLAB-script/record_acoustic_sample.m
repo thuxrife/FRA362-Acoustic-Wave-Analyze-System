@@ -67,6 +67,7 @@ function record_acoustic_sample()
     state.FS            = FS;
     state.savedFilePath = '';
     state.isRecording   = false;
+    state.isCalibrating = false;
     state.activePlayer  = [];
 
     %% 2. Construct Modern Audio Interface Figure
@@ -139,6 +140,7 @@ function record_acoustic_sample()
         'Mode 1: Automated Test (Play + Record)'
         'Mode 2: Record Only (External Stimulus)'
         'Mode 3: Sound Check (Speaker Play Only)'
+        'Mode 4: Live Gain Calibration (Match Nov 08 Baseline)'
     };
     popMode = uicontrol('Parent', pnlCtrl, 'Style', 'popupmenu', 'String', modeOptions, ...
         'Position', [15, 470, 295, 26], 'BackgroundColor', cControlBg, ...
@@ -291,7 +293,10 @@ function record_acoustic_sample()
     xlabel(axWave, 'Time (seconds)', 'Color', cTextSec, 'FontSize', 9);
     ylabel(axWave, 'Amplitude', 'Color', cTextSec, 'FontSize', 9);
     ylim(axWave, [-1.05, 1.05]);
-    hWaveLine = line(axWave, [0, 1], [0, 0], 'Color', cAccentCyn, 'LineWidth', 1.0);
+    hRefWave    = line(axWave, [0, 1], [0, 0], 'Color', [0.85, 0.65, 0.20], 'LineWidth', 1.2, 'LineStyle', '--', 'Visible', 'off');
+    hRefBandPos = line(axWave, [0, 1], [0.59, 0.59], 'Color', [0.20, 0.78, 0.42], 'LineWidth', 1.0, 'LineStyle', ':', 'Visible', 'off');
+    hRefBandNeg = line(axWave, [0, 1], [-0.59, -0.59], 'Color', [0.20, 0.78, 0.42], 'LineWidth', 1.0, 'LineStyle', ':', 'Visible', 'off');
+    hWaveLine   = line(axWave, [0, 1], [0, 0], 'Color', cAccentCyn, 'LineWidth', 1.1);
 
     % Coordinate Status Bar (Option C) below Waveform
     lblCoord = uicontrol('Parent', pnlGraph, 'Style', 'text', ...
@@ -487,6 +492,13 @@ function record_acoustic_sample()
     end
 
     function onRecordClick(~, ~)
+        % Toggle stop if Live Calibration is currently active
+        if state.isCalibrating
+            state.isCalibrating = false;
+            set(lblStatus, 'String', 'STATUS: STOPPING CALIBRATION...', 'BackgroundColor', [0.45, 0.35, 0.15]);
+            drawnow;
+            return;
+        end
         if state.isRecording
             return;
         end
@@ -525,9 +537,19 @@ function record_acoustic_sample()
         if ~exist(targetDir, 'dir'), mkdir(targetDir); end
         targetWav = fullfile(targetDir, [sampleName, '.wav']);
 
+        % Hide calibration overlays for Modes 1-3
+        if modeVal ~= 4
+            set([hRefWave, hRefBandPos, hRefBandNeg], 'Visible', 'off');
+            set(hWaveLine, 'Color', cAccentCyn);
+            title(axWave, 'Raw Waveform Oscilloscope s(t)', 'Color', cTextPri, 'FontSize', 10, 'FontWeight', 'bold');
+            xlabel(axWave, 'Time (seconds)', 'Color', cTextSec, 'FontSize', 9);
+        end
+
         % Update UI state
         set(lblStatus, 'String', 'STATUS: PREPARING RIG...', 'BackgroundColor', [0.65, 0.45, 0.10]);
-        set(btnRecord, 'Enable', 'off');
+        if modeVal ~= 4
+            set(btnRecord, 'Enable', 'off');
+        end
         set(btnPipeline, 'Enable', 'off');
         drawnow;
 
@@ -654,6 +676,155 @@ function record_acoustic_sample()
                         'BackgroundColor', [0.18, 0.20, 0.24]);
                     set(btnRecord, 'Enable', 'on');
                     set(btnPipeline, 'Enable', 'on');
+                    state.isRecording = false;
+                    return;
+
+                case 4 % Mode 4: Live Gain Calibration (Match Nov 08 Baseline)
+                    if isempty(stimSig)
+                        error('Excitation sound file not found. Run generate_sound_input.m first.');
+                    end
+
+                    state.isCalibrating = true;
+                    set(btnRecord, 'String', 'STOP CALIBRATION', 'BackgroundColor', cAccentRed, 'Enable', 'on');
+                    drawnow;
+
+                    % Load full Nov 08 Baseline waveform & target peak
+                    refPeak = 0.624;
+                    refTime = [];
+                    refSig  = [];
+                    refCsv = fullfile('logged', '2026-11-08-baseline', 'sound_sample_baseline.csv');
+
+                    if exist(refCsv, 'file')
+                        try
+                            Tref    = readtable(refCsv);
+                            refTime = Tref.Time_s;
+                            refSig  = Tref.Amp_Avg;
+                            refPeak = max(abs(refSig));
+                        catch
+                        end
+                    end
+
+                    % Setup full-sweep calibration overlay graphics
+                    if ~isempty(refSig)
+                        set(hRefWave, 'XData', refTime, 'YData', refSig, 'Visible', 'on');
+                        xSpan = [refTime(1), refTime(end)];
+                    else
+                        set(hRefWave, 'Visible', 'off');
+                        xSpan = [-0.2, stimDuration + 0.5];
+                    end
+                    set(hRefBandPos, 'XData', xSpan, 'YData', [refPeak, refPeak], 'Visible', 'on');
+                    set(hRefBandNeg, 'XData', xSpan, 'YData', [-refPeak, -refPeak], 'Visible', 'on');
+                    xlim(axWave, xSpan);
+                    ylim(axWave, [-0.85, 0.85]);
+                    xlabel(axWave, 'Time (s) [Aligned: Step 1 at 0.0s, Pre-trigger -0.2s]', 'Color', cTextSec, 'FontSize', 9);
+                    title(axWave, sprintf('LIVE CALIBRATION (Full Stimulus) | Gold Dashed = Nov 08 Ref (±%.2f FS) | Cyan/Green = Live Mic', refPeak), ...
+                        'Color', cTextPri, 'FontSize', 9, 'FontWeight', 'bold');
+
+                    calIter = 0;
+                    while state.isCalibrating && ishandle(fig)
+                        calIter = calIter + 1;
+                        set(lblStatus, 'String', sprintf('CALIBRATING PASS #%d (PLAYING STIMULUS)...', calIter), ...
+                            'BackgroundColor', [0.20, 0.45, 0.65]);
+                        drawnow;
+
+                        recObj = audiorecorder(FS, BITS, 1, selectedMicID);
+                        player = audioplayer(stimSig, stimFs, BITS, selectedSpkID);
+
+                        record(recObj);
+                        pause(0.2);
+                        playblocking(player);
+                        pause(0.5);
+                        stop(recObj);
+
+                        if ~state.isCalibrating || ~ishandle(fig), break; end
+
+                        calData = getaudiodata(recObj);
+                        if isempty(calData), continue; end
+
+                        % Align live recording to Step 1 (t = 0.0s) using AudioAnalyzer
+                        try
+                            tmpWav = fullfile(tempdir, 'fra362_live_cal_tmp.wav');
+                            audiowrite(tmpWav, calData, FS);
+                            calAn = AudioAnalyzer(tmpWav, 'AutoAlign', true, 'PreTriggerSeconds', 0.2, 'StimulusPath', stimFile);
+                            calAn.loadFile(tmpWav);
+                            liveSig  = calAn.AudioData;
+                            liveTime = calAn.TimeVector;
+                        catch
+                            liveSig  = calData;
+                            liveTime = (0:length(calData)-1)' / FS - 0.2;
+                        end
+
+                        posPk   = max(liveSig);
+                        negPk   = abs(min(liveSig));
+                        absPk   = max(posPk, negPk);
+                        symRat  = posPk / (negPk + 1e-9);
+                        gainPct = 100 * (absPk / refPeak);
+                        gainDB  = 20 * log10((absPk + 1e-9) / refPeak);
+                        peakDB  = 20 * log10(absPk + eps);
+
+                        % Evaluate pass/fail matching criteria against Nov 08 baseline
+                        isClipped = (absPk >= 0.98);
+                        isSymOK   = (symRat >= 0.85) && (symRat <= 1.15);
+                        isGainOK  = (gainPct >= 90.0) && (gainPct <= 110.0);
+
+                        if isClipped
+                            statusTxt = sprintf('CLIPPING! TURN GAIN DOWN (%.2f FS)', absPk);
+                            statusClr = cAccentRed;
+                            lineClr   = cAccentRed;
+                        elseif absPk < 0.01
+                            statusTxt = 'NO SIGNAL DETECTED (CHECK MIC/SPEAKER)';
+                            statusClr = cAccentRed;
+                            lineClr   = cAccentRed;
+                        elseif ~isSymOK
+                            statusTxt = sprintf('ASYMMETRIC / MIC BATTERY FAULT (Sym=%.2f)', symRat);
+                            statusClr = cAccentRed;
+                            lineClr   = cAccentRed;
+                        elseif isGainOK
+                            statusTxt = sprintf('MATCHED NOV 08! (%.0f%% | %+.1fdB | Sym=%.2f)', gainPct, gainDB, symRat);
+                            statusClr = cAccentGrn;
+                            lineClr   = [0.18, 0.92, 0.48];
+                        elseif gainPct < 90.0
+                            statusTxt = sprintf('TURN GAIN UP (%.0f%% | %+.1fdB | Sym=%.2f)', gainPct, gainDB, symRat);
+                            statusClr = [0.75, 0.45, 0.10];
+                            lineClr   = cAccentCyn;
+                        else
+                            statusTxt = sprintf('TURN GAIN DOWN (%.0f%% | %+.1fdB | Sym=%.2f)', gainPct, gainDB, symRat);
+                            statusClr = [0.75, 0.45, 0.10];
+                            lineClr   = [0.95, 0.70, 0.15];
+                        end
+
+                        set(hWaveLine, 'XData', liveTime, 'YData', liveSig, 'Color', lineClr);
+                        set(lblStatus, 'String', statusTxt, 'BackgroundColor', statusClr);
+                        set(txtDiag, 'String', sprintf( ...
+                            'Pass #%d | Live Peak: %.3f FS (Ref: %.3f)\nGain Err : %+.2f dB (%.1f%% of Nov 08)\nPos/Neg  : +%.3f / -%.3f (Sym: %.2f)\nMatch    : %s', ...
+                            calIter, absPk, refPeak, gainDB, gainPct, posPk, negPk, symRat, ...
+                            ternaryStr(isGainOK && isSymOK && ~isClipped, 'PASS - READY TO RECORD', 'ADJUST HARDWARE')));
+
+                        set(hMeterBar, 'YData', max(peakDB, -60));
+                        if isClipped || ~isSymOK
+                            set(hMeterBar, 'FaceColor', cAccentRed);
+                        elseif isGainOK
+                            set(hMeterBar, 'FaceColor', cAccentGrn);
+                        else
+                            set(hMeterBar, 'FaceColor', [0.95, 0.75, 0.15]);
+                        end
+                        drawnow;
+
+                        % Brief 0.6s settle pause before next calibration pass
+                        for pTick = 1:6
+                            if ~state.isCalibrating || ~ishandle(fig), break; end
+                            pause(0.1);
+                            drawnow;
+                        end
+                    end
+
+                    % Cleanly restore UI after stopping calibration
+                    if ishandle(fig)
+                        set(btnRecord, 'String', 'START RECORDING / TEST', 'BackgroundColor', cAccentGrn, 'Enable', 'on');
+                        set(btnPipeline, 'Enable', 'on');
+                        set(lblStatus, 'String', 'STATUS: CALIBRATION STOPPED', 'BackgroundColor', [0.18, 0.20, 0.24]);
+                    end
+                    state.isCalibrating = false;
                     state.isRecording = false;
                     return;
             end
@@ -786,8 +957,11 @@ function record_acoustic_sample()
             set(lblStatus, 'String', 'STATUS: ERROR OCCURRED', 'BackgroundColor', cAccentRed);
         end
 
-        set(btnRecord, 'Enable', 'on');
-        set(btnPipeline, 'Enable', 'on');
+        if ishandle(fig)
+            set(btnRecord, 'String', 'START RECORDING / TEST', 'BackgroundColor', cAccentGrn, 'Enable', 'on');
+            set(btnPipeline, 'Enable', 'on');
+        end
+        state.isCalibrating = false;
         state.isRecording = false;
     end
 
@@ -922,7 +1096,16 @@ function record_acoustic_sample()
     end
 
     function onClose(~, ~)
+        state.isCalibrating = false;
         delete(fig);
+    end
+end
+
+function out = ternaryStr(cond, a, b)
+    if cond
+        out = a;
+    else
+        out = b;
     end
 end
 
