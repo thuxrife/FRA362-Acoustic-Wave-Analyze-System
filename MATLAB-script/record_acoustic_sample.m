@@ -68,6 +68,7 @@ function record_acoustic_sample()
     state.savedFilePath = '';
     state.isRecording   = false;
     state.isCalibrating = false;
+    state.figSpecCal    = [];
     state.activePlayer  = [];
 
     %% 2. Construct Modern Audio Interface Figure
@@ -318,7 +319,8 @@ function record_acoustic_sample()
     ylabel(axSpec, '|Amplitude|', 'Color', cTextSec, 'FontSize', 9);
     xlim(axSpec, [0, 2200]);
     ylim(axSpec, [0, 0.05]);
-    hSpecLine = plot(axSpec, [0, 1], [0, 0], 'Color', [0.95, 0.35, 0.25], 'LineWidth', 1.2);
+    hRefSpec   = plot(axSpec, nan, nan, '--o', 'Color', [0.85, 0.65, 0.20], 'LineWidth', 1.3, 'MarkerSize', 4, 'Visible', 'off');
+    hSpecLine  = plot(axSpec, [0, 1], [0, 0], 'Color', [0.95, 0.35, 0.25], 'LineWidth', 1.2);
     hSpecPeaks = plot(axSpec, nan, nan, 'o', 'Color', [1.0, 0.85, 0.20], ...
         'MarkerFaceColor', [0.95, 0.35, 0.25], 'MarkerSize', 5, 'LineWidth', 1.0);
 
@@ -539,10 +541,13 @@ function record_acoustic_sample()
 
         % Hide calibration overlays for Modes 1-3
         if modeVal ~= 4
-            set([hRefWave, hRefBandPos, hRefBandNeg], 'Visible', 'off');
+            set([hRefWave, hRefBandPos, hRefBandNeg, hRefSpec], 'Visible', 'off');
             set(hWaveLine, 'Color', cAccentCyn);
+            set(hSpecLine, 'Color', [0.95, 0.35, 0.25], 'Marker', 'none');
             title(axWave, 'Raw Waveform Oscilloscope s(t)', 'Color', cTextPri, 'FontSize', 10, 'FontWeight', 'bold');
             xlabel(axWave, 'Time (seconds)', 'Color', cTextSec, 'FontSize', 9);
+            title(axSpec, 'Frequency Spectrum (Raw FFT)', 'Color', cTextPri, 'FontSize', 10, 'FontWeight', 'bold');
+            ylabel(axSpec, '|Amplitude|', 'Color', cTextSec, 'FontSize', 9);
         end
 
         % Update UI state
@@ -688,10 +693,13 @@ function record_acoustic_sample()
                     set(btnRecord, 'String', 'STOP CALIBRATION', 'BackgroundColor', cAccentRed, 'Enable', 'on');
                     drawnow;
 
-                    % Load full Nov 08 Baseline waveform & target peak
-                    refPeak = 0.624;
-                    refTime = [];
-                    refSig  = [];
+                    % Load full Nov 08 Baseline waveform, target peak, 16-step curve, and stitched spectrogram
+                    refPeak      = 0.624;
+                    refTime      = [];
+                    refSig       = [];
+                    refStepFreqs = (300:100:1800)';
+                    refStepAmps  = nan(16, 1);
+                    refSpecDB    = [];
                     refCsv = fullfile('logged', '2026-11-08-baseline', 'sound_sample_baseline.csv');
 
                     if exist(refCsv, 'file')
@@ -700,11 +708,24 @@ function record_acoustic_sample()
                             refTime = Tref.Time_s;
                             refSig  = Tref.Amp_Avg;
                             refPeak = max(abs(refSig));
+                            refOnsets = zeros(16, 1);
+                            refEnds   = zeros(16, 1);
+                            for sk = 1:16
+                                mSk = find(Tref.Step_ID == sk);
+                                if ~isempty(mSk)
+                                    refOnsets(sk)   = mSk(1);
+                                    refEnds(sk)     = mSk(end);
+                                    w1r = max(1, mSk(1) - round(0.003 * FS));
+                                    w2r = min(length(refSig), mSk(end) + round(0.003 * FS));
+                                    refStepAmps(sk) = max(abs(refSig(w1r:w2r)));
+                                end
+                            end
+                            refSpecDB = computeStitchedSpecDB(refSig, refOnsets, FS);
                         catch
                         end
                     end
 
-                    % Setup full-sweep calibration overlay graphics
+                    % Setup full-sweep waveform + 16-step frequency calibration overlays
                     if ~isempty(refSig)
                         set(hRefWave, 'XData', refTime, 'YData', refSig, 'Visible', 'on');
                         xSpan = [refTime(1), refTime(end)];
@@ -717,7 +738,19 @@ function record_acoustic_sample()
                     xlim(axWave, xSpan);
                     ylim(axWave, [-0.85, 0.85]);
                     xlabel(axWave, 'Time (s) [Aligned: Step 1 at 0.0s, Pre-trigger -0.2s]', 'Color', cTextSec, 'FontSize', 9);
-                    title(axWave, sprintf('LIVE CALIBRATION (Full Stimulus) | Gold Dashed = Nov 08 Ref (±%.2f FS) | Cyan/Green = Live Mic', refPeak), ...
+                    title(axWave, sprintf('LIVE AMPLITUDE CALIBRATION | Gold Dashed = Nov 08 Ref (±%.2f FS) | Cyan/Green = Live Mic', refPeak), ...
+                        'Color', cTextPri, 'FontSize', 9, 'FontWeight', 'bold');
+
+                    if all(~isnan(refStepAmps))
+                        set(hRefSpec, 'XData', refStepFreqs, 'YData', refStepAmps, 'Visible', 'on');
+                        ylim(axSpec, [0, max(refStepAmps) * 1.25]);
+                    else
+                        set(hRefSpec, 'Visible', 'off');
+                    end
+                    set(hSpecPeaks, 'XData', nan, 'YData', nan);
+                    xlim(axSpec, [200, 2100]);
+                    ylabel(axSpec, 'Step Peak Amp [FS]', 'Color', cTextSec, 'FontSize', 9);
+                    title(axSpec, 'LIVE FREQUENCY RESPONSE (300-1800 Hz) | Gold Dashed = Nov 08 Ref | Cyan/Green = Live Mic', ...
                         'Color', cTextPri, 'FontSize', 9, 'FontWeight', 'bold');
 
                     calIter = 0;
@@ -741,7 +774,9 @@ function record_acoustic_sample()
                         calData = getaudiodata(recObj);
                         if isempty(calData), continue; end
 
-                        % Align live recording to Step 1 (t = 0.0s) using AudioAnalyzer
+                        % Align live recording to Step 1 (t = 0.0s) and extract 16-step peaks + stitched spectrogram
+                        liveStepAmps = nan(16, 1);
+                        liveSpecDB   = [];
                         try
                             tmpWav = fullfile(tempdir, 'fra362_live_cal_tmp.wav');
                             audiowrite(tmpWav, calData, FS);
@@ -754,6 +789,31 @@ function record_acoustic_sample()
                             liveTime = (0:length(calData)-1)' / FS - 0.2;
                         end
 
+                        % Map the 16 aligned frequency step windows directly (no private method call)
+                        [~, idxZeroLive] = min(abs(liveTime - 0.0));
+                        liveOnsets = zeros(16, 1);
+                        M_live = length(liveSig);
+                        if exist('refOnsets', 'var') && any(refOnsets > 0) && ~isempty(refTime)
+                            [~, idxZeroRef] = min(abs(refTime - 0.0));
+                            for sk = 1:16
+                                if refOnsets(sk) > 0 && refEnds(sk) >= refOnsets(sk)
+                                    i1 = idxZeroLive + (refOnsets(sk) - idxZeroRef);
+                                    i2 = idxZeroLive + (refEnds(sk)   - idxZeroRef);
+                                    if i1 >= 1 && i2 <= M_live
+                                        liveOnsets(sk) = i1;
+                                        % Search +/- 3 ms around aligned step onset for exact burst peak
+                                        w1 = max(1, i1 - round(0.003 * FS));
+                                        w2 = min(M_live, i2 + round(0.003 * FS));
+                                        liveStepAmps(sk) = max(abs(liveSig(w1:w2)));
+                                    end
+                                end
+                            end
+                            try
+                                liveSpecDB = computeStitchedSpecDB(liveSig, liveOnsets, FS);
+                            catch
+                            end
+                        end
+
                         posPk   = max(liveSig);
                         negPk   = abs(min(liveSig));
                         absPk   = max(posPk, negPk);
@@ -762,10 +822,64 @@ function record_acoustic_sample()
                         gainDB  = 20 * log10((absPk + 1e-9) / refPeak);
                         peakDB  = 20 * log10(absPk + eps);
 
+                        % Compute 16-step frequency calibration metrics (Correlation r & MAE dB)
+                        validF = ~isnan(liveStepAmps) & ~isnan(refStepAmps) & (liveStepAmps > 0) & (refStepAmps > 0);
+                        if sum(validF) >= 4
+                            Rmat      = corrcoef(liveStepAmps(validF), refStepAmps(validF));
+                            freqCorr  = Rmat(1, 2);
+                            freqMaeDB = mean(abs(20 * log10(liveStepAmps(validF) ./ refStepAmps(validF))));
+                        else
+                            freqCorr  = NaN;
+                            freqMaeDB = NaN;
+                        end
+
+                        % Compute 2D stitched spectrogram similarity vs Nov 08 baseline & update visual window
+                        if ~isempty(refSpecDB) && ~isempty(liveSpecDB) && isequal(size(refSpecDB), size(liveSpecDB))
+                            Rs        = corrcoef(liveSpecDB(:), refSpecDB(:));
+                            specCorr  = Rs(1, 2);
+                            specMaeDB = mean(abs(liveSpecDB(:) - refSpecDB(:)));
+                            diffSpecDB = liveSpecDB - refSpecDB;
+
+                            % Create or reuse 3-panel Live Spectrogram comparison figure
+                            if isempty(state.figSpecCal) || ~ishandle(state.figSpecCal)
+                                state.figSpecCal = figure('Name', 'Live Spectrogram Calibration (Nov 08 vs Live vs Delta dB)', ...
+                                    'NumberTitle', 'off', 'Color', [0.11, 0.12, 0.14], ...
+                                    'Position', [180, 90, 880, 680], 'MenuBar', 'none');
+                            end
+                            figure(state.figSpecCal);
+                            tSpecAx = linspace(0, 0.80, size(refSpecDB, 2));
+                            fSpecAx = linspace(0, 2500, size(refSpecDB, 1));
+
+                            axS1 = subplot(3, 1, 1);
+                            imagesc(axS1, tSpecAx, fSpecAx, refSpecDB, [-60, 0]);
+                            axis(axS1, 'xy'); colormap(axS1, 'parula'); colorbar(axS1);
+                            title(axS1, '1. Nov 08 Baseline Stitched Spectrogram (0-2500 Hz, dB)', 'Color', cTextPri, 'FontSize', 9, 'FontWeight', 'bold');
+                            ylabel(axS1, 'Freq (Hz)', 'Color', cTextSec); set(axS1, 'XColor', cTextSec, 'YColor', cTextSec);
+
+                            axS2 = subplot(3, 1, 2);
+                            imagesc(axS2, tSpecAx, fSpecAx, liveSpecDB, [-60, 0]);
+                            axis(axS2, 'xy'); colormap(axS2, 'parula'); colorbar(axS2);
+                            title(axS2, sprintf('2. Live Mic Stitched Spectrogram (Pass #%d | r = %.3f | MAE = %.2f dB)', calIter, specCorr, specMaeDB), ...
+                                'Color', cTextPri, 'FontSize', 9, 'FontWeight', 'bold');
+                            ylabel(axS2, 'Freq (Hz)', 'Color', cTextSec); set(axS2, 'XColor', cTextSec, 'YColor', cTextSec);
+
+                            axS3 = subplot(3, 1, 3);
+                            imagesc(axS3, tSpecAx, fSpecAx, diffSpecDB, [-15, 15]);
+                            axis(axS3, 'xy'); colormap(axS3, 'jet'); colorbar(axS3);
+                            title(axS3, '3. Difference Map (Live - Nov 08, +/-15 dB | Green/Zero = Matched)', 'Color', cTextPri, 'FontSize', 9, 'FontWeight', 'bold');
+                            xlabel(axS3, 'Stitched 16-Step Echo Time (s)', 'Color', cTextSec);
+                            ylabel(axS3, 'Freq (Hz)', 'Color', cTextSec); set(axS3, 'XColor', cTextSec, 'YColor', cTextSec);
+                        else
+                            specCorr  = NaN;
+                            specMaeDB = NaN;
+                        end
+
                         % Evaluate pass/fail matching criteria against Nov 08 baseline
                         isClipped = (absPk >= 0.98);
                         isSymOK   = (symRat >= 0.85) && (symRat <= 1.15);
                         isGainOK  = (gainPct >= 90.0) && (gainPct <= 110.0);
+                        isFreqOK  = isnan(freqCorr) || ((freqCorr >= 0.92) && (freqMaeDB <= 2.0));
+                        isSpecOK  = isnan(specCorr) || ((specCorr >= 0.85) && (specMaeDB <= 3.5));
 
                         if isClipped
                             statusTxt = sprintf('CLIPPING! TURN GAIN DOWN (%.2f FS)', absPk);
@@ -779,26 +893,37 @@ function record_acoustic_sample()
                             statusTxt = sprintf('ASYMMETRIC / MIC BATTERY FAULT (Sym=%.2f)', symRat);
                             statusClr = cAccentRed;
                             lineClr   = cAccentRed;
-                        elseif isGainOK
-                            statusTxt = sprintf('MATCHED NOV 08! (%.0f%% | %+.1fdB | Sym=%.2f)', gainPct, gainDB, symRat);
+                        elseif isGainOK && isFreqOK && isSpecOK
+                            statusTxt = sprintf('MATCHED NOV 08! (%.0f%% | Spec r=%.2f)', gainPct, specCorr);
                             statusClr = cAccentGrn;
                             lineClr   = [0.18, 0.92, 0.48];
+                        elseif isGainOK && (~isFreqOK || ~isSpecOK)
+                            statusTxt = sprintf('GAIN OK, FREQ/SPEC MISMATCH (Spec r=%.2f)', specCorr);
+                            statusClr = [0.75, 0.45, 0.10];
+                            lineClr   = [0.95, 0.70, 0.15];
                         elseif gainPct < 90.0
-                            statusTxt = sprintf('TURN GAIN UP (%.0f%% | %+.1fdB | Sym=%.2f)', gainPct, gainDB, symRat);
+                            statusTxt = sprintf('TURN GAIN UP (%.0f%% | %+.1fdB | Spec r=%.2f)', gainPct, gainDB, specCorr);
                             statusClr = [0.75, 0.45, 0.10];
                             lineClr   = cAccentCyn;
                         else
-                            statusTxt = sprintf('TURN GAIN DOWN (%.0f%% | %+.1fdB | Sym=%.2f)', gainPct, gainDB, symRat);
+                            statusTxt = sprintf('TURN GAIN DOWN (%.0f%% | %+.1fdB | Spec r=%.2f)', gainPct, gainDB, specCorr);
                             statusClr = [0.75, 0.45, 0.10];
                             lineClr   = [0.95, 0.70, 0.15];
                         end
 
                         set(hWaveLine, 'XData', liveTime, 'YData', liveSig, 'Color', lineClr);
+                        if any(~isnan(liveStepAmps))
+                            set(hSpecLine, 'XData', refStepFreqs, 'YData', liveStepAmps, 'Color', lineClr, 'Marker', 'o', 'MarkerSize', 4);
+                            maxSp = max([refStepAmps; liveStepAmps; 0.05]);
+                            ylim(axSpec, [0, maxSp * 1.20]);
+                            title(axSpec, sprintf('LIVE FREQ & SPEC | Freq r=%.2f (%.1fdB) | 2D Spec r=%.2f (%.1fdB)', ...
+                                freqCorr, freqMaeDB, specCorr, specMaeDB), 'Color', cTextPri, 'FontSize', 9, 'FontWeight', 'bold');
+                        end
                         set(lblStatus, 'String', statusTxt, 'BackgroundColor', statusClr);
                         set(txtDiag, 'String', sprintf( ...
-                            'Pass #%d | Live Peak: %.3f FS (Ref: %.3f)\nGain Err : %+.2f dB (%.1f%% of Nov 08)\nPos/Neg  : +%.3f / -%.3f (Sym: %.2f)\nMatch    : %s', ...
-                            calIter, absPk, refPeak, gainDB, gainPct, posPk, negPk, symRat, ...
-                            ternaryStr(isGainOK && isSymOK && ~isClipped, 'PASS - READY TO RECORD', 'ADJUST HARDWARE')));
+                            'Pass #%d | Peak: %.3f FS (%+.1fdB, %.0f%%) | Sym: %.2f\nFreq: r=%.3f (%.2fdB) | Spec: r=%.3f (%.2fdB)\nMatch: %s', ...
+                            calIter, absPk, gainDB, gainPct, symRat, freqCorr, freqMaeDB, specCorr, specMaeDB, ...
+                            ternaryStr(isGainOK && isSymOK && isFreqOK && isSpecOK && ~isClipped, 'PASS - READY TO RECORD', 'ADJUST HARDWARE')));
 
                         set(hMeterBar, 'YData', max(peakDB, -60));
                         if isClipped || ~isSymOK
@@ -1097,6 +1222,9 @@ function record_acoustic_sample()
 
     function onClose(~, ~)
         state.isCalibrating = false;
+        if ~isempty(state.figSpecCal) && ishandle(state.figSpecCal)
+            delete(state.figSpecCal);
+        end
         delete(fig);
     end
 end
@@ -1107,6 +1235,32 @@ function out = ternaryStr(cond, a, b)
     else
         out = b;
     end
+end
+
+function S_db = computeStitchedSpecDB(sig, stepOnsets, fs)
+    % Builds a stitched 16-step echo-window spectrogram in dB (0-2500 Hz)
+    % matching build_database.py for live calibration verification.
+    nPre  = round(0.005 * fs);
+    nPost = round(0.045 * fs);
+    winLen = nPre + nPost;
+    stitched = zeros(16 * winLen, 1);
+    M = length(sig);
+
+    for k = 1:min(16, length(stepOnsets))
+        i0 = stepOnsets(k);
+        if i0 <= 0 || i0 > M, continue; end
+        s1 = max(1, i0 - nPre);
+        s2 = min(M, i0 + nPost - 1);
+        seg = sig(s1:s2);
+        L = min(winLen, length(seg));
+        stitched((k-1)*winLen + (1:L)) = seg(1:L);
+    end
+
+    winVec = hann(1024);
+    [S, F, ~] = spectrogram(stitched, winVec, 896, 2048, fs);
+    fMask = (F <= 2500);
+    S_norm = (2.0 / sum(winVec)) * abs(S(fMask, :));
+    S_db = max(-60, min(0, 20 * log10(S_norm + 1e-7)));
 end
 
 function [stimPaths, stimNames] = scanStimulusFolder(stimDir, pref1, pref2)
