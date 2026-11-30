@@ -137,6 +137,7 @@ Each row represents **1 active frequency step of 1 repeat** (`19 files × 10 rep
 | `fft_peak_freq_hz` | Numerical | Continuous frequency (Hz) corresponding to `fft_amplitude` ($\approx 5.38\text{ Hz}$ bin spacing), capturing frequency shifts and duct resonance pull. |
 | `position_tof_m` | Numerical | Automated Time-of-Flight obstacle distance $x = \frac{c \cdot t_{\text{edge}}}{2}$ ($c = 346.0\text{ m/s}$), measured at the $45\%$ leading edge of the baseline-subtracted Hilbert envelope $\Delta E(t) = |H\{s_{\text{test}}\}| - |H\{s_{\text{base}}\}|$ averaged across high-SNR steps ($900\text{--}1800\text{ Hz}$). Validated against rig ground truth (median error $4.96\text{ cm}$). Set to `0.0` for clean baseline. |
 | `position_true_m` | Numerical | Tape-measured physical obstacle distance along the pipe (`Front = 0.52 m`, `Middle = 1.04 m`, `Rear = 1.64 m`, `Baseline = 0.00 m`) kept as a reality-validation reference (drop before training generalizable models). |
+| `position_label` | Categorical | Categorical obstacle zone parsed from sample metadata (`Baseline`, `Front`, `Middle`, `Rear`). |
 | `sediment_type` | Categorical | Material class parsed from sample metadata (`Baseline`, `Clay`, `Stone`, `Leaf`). |
 | `blockage_percent` | Categorical | Cross-sectional pipe blockage class parsed from sample metadata (`0%`, `25%`, `50%`, `75%`, `100%`). |
 
