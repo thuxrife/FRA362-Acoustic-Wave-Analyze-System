@@ -1,15 +1,13 @@
 """
-Unified Acoustic ML & Spectrogram Database Builder
-==================================================
-Generates two ML-ready databases under /database:
+Unified Acoustic ML Database Builder
+====================================
+Generates ML-ready tabular databases under /database:
   1. database/tabular/acoustic_dataset.csv
      - 1 row = 1 active Frequency Step per Repeat (zero silence rows)
-     - Features: amplitude_rms, amplitude_peak, delta_amplitude_db,
-       fft_amplitude, frequency_step_hz, fft_peak_freq_hz,
-       position_tof_m, position_true_m, sediment_type, blockage_percent
-  2. database/spectrogram/
-     - images/*.png : Stitched 16-step echo-window spectrograms (axis-free PNGs)
-     - spectrogram_index.csv : Manifest mapping each PNG to labels & ToF
+  2. database/tabular_raw/acoustic_dataset_raw.csv
+     - Unscreened active time samples (Step_ID > 0)
+  3. database/stft_features/acoustic_stft_dataset.csv
+     - Wide band-pooled STFT early/late echo dataset (1 row = 1 repeat)
 
 Usage:
   python build_database.py                          # Default structured 2026-11-08 folders
@@ -21,7 +19,6 @@ import argparse
 import glob
 import os
 import re
-import sys
 import numpy as np
 import pandas as pd
 from scipy.signal import hilbert, spectrogram
@@ -32,6 +29,9 @@ import matplotlib.pyplot as plt
 
 # Physical constants (FRA362 100 mm PVC duct rig at ~25 C)
 SPEED_OF_SOUND = 346.0  # m/s
+PIPE_LENGTH_M = 2.08    # m (effective acoustic pipe length)
+T_ROUNDTRIP_MS = (2.0 * PIPE_LENGTH_M / SPEED_OF_SOUND) * 1000.0  # ~12.02 ms (1 round-trip)
+T_LATE_END_MS = 3.0 * T_ROUNDTRIP_MS                              # ~36.07 ms (bounces 2 & 3)
 FS_DEFAULT = 44100      # Hz
 N_FFT = 8192            # ~5.38 Hz continuous frequency bin resolution
 
@@ -127,8 +127,46 @@ def estimate_fs(df: pd.DataFrame) -> int:
     return FS_DEFAULT
 
 
+def compute_step_stft_bands(sig: np.ndarray, idx_start: int, freq_hz: float, fs: int) -> tuple:
+    """
+    Compute narrowband STFT mean dB energy around freq_hz (+/- 100 Hz) in two
+    first-principles acoustic round-trip windows (t1 = 2L/c ~= 12.0 ms):
+      - Early reflection window : [0, t1]        (direct wave + 1st bounce)
+      - Late reverberation window: [t1, 3 * t1]  (bounces 2 & 3, ~12.0-36.1 ms)
+    """
+    n_pre = int(round(0.002 * fs))
+    n_post = int(round(((T_LATE_END_MS + 4.0) / 1000.0) * fs))
+    win_len = n_pre + n_post
+    s1 = max(0, idx_start - n_pre)
+    s2 = min(len(sig), idx_start + n_post)
+    seg = sig[s1:s2]
+    if len(seg) < win_len:
+        seg = np.pad(seg, (0, win_len - len(seg)))
+    seg = seg[:win_len]
+
+    f_arr, t_arr, Sxx = spectrogram(
+        seg,
+        fs=fs,
+        window="hann",
+        nperseg=256,
+        noverlap=224,
+        nfft=1024,
+        mode="magnitude",
+    )
+    # Time relative to step onset (ms)
+    t_ms = (t_arr * 1000.0) - 2.0
+    f_mask = (f_arr >= max(100.0, freq_hz - 100.0)) & (f_arr <= min(2400.0, freq_hz + 100.0))
+    S_db = 20.0 * np.log10(Sxx[f_mask, :] + 1e-7)
+
+    early_mask = (t_ms >= 0.0) & (t_ms < T_ROUNDTRIP_MS)
+    late_mask = (t_ms >= T_ROUNDTRIP_MS) & (t_ms <= T_LATE_END_MS)
+    early_db = float(np.mean(S_db[:, early_mask])) if np.any(early_mask) else float(np.mean(S_db))
+    late_db = float(np.mean(S_db[:, late_mask])) if np.any(late_mask) else float(np.mean(S_db))
+    return early_db, late_db
+
+
 def precompute_baseline_stats(base_df: pd.DataFrame, fs: int) -> dict:
-    """Extract per-step baseline RMS, raw waveforms, and aligned echo-window envelopes."""
+    """Extract per-step baseline RMS, raw waveforms, STFT early/late dB, and Hilbert envelopes."""
     sig_b = base_df["Amp_Avg"].values.astype(np.float64)
     step_ids = base_df["Step_ID"].values
     n_pre = int(round(0.002 * fs))
@@ -138,6 +176,8 @@ def precompute_baseline_stats(base_df: pd.DataFrame, fs: int) -> dict:
     rms_by_step = {}
     env_by_step = {}
     raw_by_step = {}
+    stft_early_base = {}
+    stft_late_base = {}
 
     for s in range(1, 17):
         idx = np.where(step_ids == s)[0]
@@ -146,6 +186,11 @@ def precompute_baseline_stats(base_df: pd.DataFrame, fs: int) -> dict:
         seg = sig_b[idx]
         rms_by_step[s] = float(np.sqrt(np.mean(seg ** 2))) + 1e-12
         raw_by_step[s] = seg.copy()
+
+        freq_hz = 300.0 + 100.0 * (s - 1)
+        e_db, l_db = compute_step_stft_bands(sig_b, int(idx[0]), freq_hz, fs)
+        stft_early_base[s] = e_db
+        stft_late_base[s] = l_db
 
         # Peak-aligned Hilbert envelope window for ToF differential
         i0 = idx[0]
@@ -162,6 +207,8 @@ def precompute_baseline_stats(base_df: pd.DataFrame, fs: int) -> dict:
         "rms_by_step": rms_by_step,
         "env_by_step": env_by_step,
         "raw_by_step": raw_by_step,
+        "stft_early_base": stft_early_base,
+        "stft_late_base": stft_late_base,
         "n_pre": n_pre,
         "n_post": n_post,
         "n_align": n_align,
@@ -263,69 +310,119 @@ def compute_step_fft_peak(sig: np.ndarray, idx_start: int, idx_end: int, fs: int
     return float(band_mag[pk_i]), float(band_freqs[pk_i])
 
 
-def save_stitched_spectrogram_png(
-    sig: np.ndarray,
-    step_ids: np.ndarray,
-    fs: int,
-    out_png_path: str,
-) -> bool:
+def save_stft_quick_lookup_plot(df_stft: pd.DataFrame, out_png_path: str, db_label: str) -> None:
+    """Save a visual quick-lookup dashboard next to acoustic_stft_dataset.csv.
+    Automatically separates Blockage % profiles into 1 subplot per material when >1 material exists.
     """
-    Stitch each step's 50 ms echo window ([onset - 5ms, onset + 45ms]) across all 16 steps
-    into a continuous 0.80 s signal (zero dead silence gaps), compute STFT in dB (0-2500 Hz),
-    and save a clean axis-free PNG image for CNN ingestion.
-    """
-    n_pre = int(round(0.005 * fs))
-    n_post = int(round(0.045 * fs))
-    win_len = n_pre + n_post
+    sub = df_stft[df_stft["sediment_type"] != "Baseline"].copy()
+    if len(sub) < 2:
+        return
 
-    chunks = []
-    for s in range(1, 17):
-        idx = np.where(step_ids == s)[0]
-        if len(idx) == 0:
-            chunks.append(np.zeros(win_len, dtype=np.float64))
-            continue
-        i0 = idx[0]
-        s1 = max(0, i0 - n_pre)
-        s2 = min(len(sig), i0 + n_post)
-        seg = sig[s1:s2]
-        if len(seg) < win_len:
-            seg = np.pad(seg, (0, win_len - len(seg)))
-        chunks.append(seg[:win_len])
+    freqs = np.arange(300, 1900, 100)
+    early_cols = [f"stft_early_db_{f}Hz" for f in freqs]
+    late_cols = [f"stft_late_db_{f}Hz" for f in freqs]
+    stft_cols = early_cols + late_cols
 
-    stitched = np.concatenate(chunks)
+    mats = sorted(sub["sediment_type"].unique())
+    pcts = [p for p in ["25%", "50%", "75%", "100%"] if p in sub["blockage_percent"].unique()]
+    is_multi_mat = len(mats) > 1
 
-    # STFT parameters: 1024-pt window (~23 ms), 896 overlap (~87.5%) -> smooth continuous image
-    f_arr, t_arr, Sxx = spectrogram(
-        stitched,
-        fs=fs,
-        window="hann",
-        nperseg=1024,
-        noverlap=896,
-        nfft=2048,
-        mode="magnitude",
-    )
+    mat_palette = {"Clay": "#E65100", "Stone": "#1565C0", "Leaf": "#2E7D32"}
+    pct_palette = {"25%": "#1E88E5", "50%": "#43A047", "75%": "#FB8C00", "100%": "#D32F2F"}
+    fallback = ["#1565C0", "#E65100", "#2E7D32", "#8E24AA", "#00838F"]
 
-    # Crop to 0 - 2500 Hz passband
-    f_mask = f_arr <= 2500.0
-    S_band = Sxx[f_mask, :]
-    S_db = 20.0 * np.log10(S_band + 1e-7)
+    group_col = "sediment_type" if is_multi_mat else "blockage_percent"
+    group_vals = mats if is_multi_mat else (pcts if pcts else sorted(sub["blockage_percent"].unique()))
+    color_map = mat_palette if is_multi_mat else pct_palette
 
-    # Save purely axis-free PNG with fixed global dB scale [-60, 0] for consistent brightness
-    fig = plt.figure(figsize=(3.2, 2.24), dpi=100)  # 320 x 224 px
-    ax = fig.add_axes([0.0, 0.0, 1.0, 1.0])
-    ax.imshow(
-        S_db,
-        origin="lower",
-        aspect="auto",
-        cmap="viridis",
-        vmin=-60.0,
-        vmax=0.0,
-        interpolation="bilinear",
-    )
-    ax.axis("off")
-    fig.savefig(out_png_path, dpi=100, pad_inches=0)
+    def _plot_pct_profile(ax, df_mat, title_str):
+        plotted = False
+        for idx_p, p_val in enumerate(pcts):
+            sub_p = df_mat[df_mat["blockage_percent"] == p_val]
+            if len(sub_p) == 0:
+                continue
+            plotted = True
+            c = pct_palette.get(p_val, fallback[idx_p % len(fallback)])
+            ax.plot(freqs, sub_p[early_cols].mean().values, "o-", color=c, lw=2, ms=4, label=f"{p_val} Early")
+            ax.plot(freqs, sub_p[late_cols].mean().values, "s--", color=c, lw=1.4, ms=3.5, alpha=0.75, label=f"{p_val} Late")
+        ax.axhline(0, color="gray", ls="--", lw=1)
+        ax.set_title(title_str, fontweight="bold", fontsize=10)
+        ax.set_xlabel("Frequency Step (Hz)")
+        ax.set_ylabel("Mean STFT ΔdB vs Baseline")
+        ax.grid(True, alpha=0.3)
+        if plotted:
+            ax.legend(loc="best", ncol=2, fontsize=7.8)
+
+    if is_multi_mat:
+        n_cols = max(3, len(mats))
+        fig, axes = plt.subplots(2, n_cols, figsize=(5.6 * n_cols, 9.2), facecolor="white")
+        plt.subplots_adjust(hspace=0.35, wspace=0.22, top=0.91)
+        ax_early = axes[0, 0]
+        ax_late = axes[0, 1]
+        ax_pca = axes[0, 2]
+        for c_extra in range(3, n_cols):
+            axes[0, c_extra].axis("off")
+        mat_axes = [axes[1, idx_m] for idx_m in range(len(mats))]
+        for c_extra in range(len(mats), n_cols):
+            axes[1, c_extra].axis("off")
+    else:
+        fig, axes = plt.subplots(2, 2, figsize=(13.5, 8.8), facecolor="white")
+        plt.subplots_adjust(hspace=0.34, wspace=0.22, top=0.91)
+        ax_early, ax_late, ax_mat0, ax_pca = axes[0, 0], axes[0, 1], axes[1, 0], axes[1, 1]
+        mat_axes = [ax_mat0]
+
+    fig.suptitle(f"STFT Quick-Lookup Dashboard — {db_label} (N = {len(sub)} blockage repeats)",
+                 fontsize=14, fontweight="bold")
+
+    # Top Row Left & Middle: Early Echo (0-12 ms) and Late Decay (12-36 ms)
+    for ax, cols, win_title in [
+        (ax_early, early_cols, f"1. Early Echo (0–{T_ROUNDTRIP_MS:.1f} ms) by {group_col}"),
+        (ax_late, late_cols, f"2. Late Decay ({T_ROUNDTRIP_MS:.1f}–{T_LATE_END_MS:.1f} ms) by {group_col}"),
+    ]:
+        for idx_g, g_val in enumerate(group_vals):
+            g_sub = sub[sub[group_col] == g_val][cols]
+            if len(g_sub) == 0:
+                continue
+            c = color_map.get(g_val, fallback[idx_g % len(fallback)])
+            mu, sd = g_sub.mean().values, g_sub.std().values
+            ax.plot(freqs, mu, "o-", color=c, lw=2, ms=4, label=f"{g_val} (n={len(g_sub)})")
+            if len(g_sub) > 1:
+                ax.fill_between(freqs, mu - sd, mu + sd, color=c, alpha=0.14)
+        ax.axhline(0, color="gray", ls="--", lw=1)
+        ax.set_title(win_title, fontweight="bold", fontsize=10)
+        ax.set_xlabel("Frequency Step (Hz)")
+        ax.set_ylabel("Mean STFT ΔdB vs Baseline")
+        ax.grid(True, alpha=0.3)
+        ax.legend(loc="best", fontsize=8.5)
+
+    # Top Row Right (or Bottom Right for 1-mat): 2D PCA Cluster Map (pure NumPy SVD)
+    pca_num = 3 if is_multi_mat else 4
+    X = sub[stft_cols].values.astype(np.float64)
+    X_std = (X - X.mean(axis=0)) / (X.std(axis=0) + 1e-9)
+    _, S_vals, Vt = np.linalg.svd(X_std, full_matrices=False)
+    Z = X_std @ Vt[:2].T
+    var_pct = (S_vals[:2] ** 2) / (np.sum(S_vals ** 2) + 1e-12) * 100.0
+    for idx_g, g_val in enumerate(group_vals):
+        m = (sub[group_col].values == g_val)
+        c = color_map.get(g_val, fallback[idx_g % len(fallback)])
+        ax_pca.scatter(Z[m, 0], Z[m, 1], color=c, s=36, alpha=0.82, edgecolors="white", lw=0.4, label=g_val)
+    ax_pca.set_title(f"{pca_num}. 2D PCA Map by {group_col} (Var = {var_pct.sum():.1f}%)", fontweight="bold", fontsize=10)
+    ax_pca.set_xlabel(f"PC1 ({var_pct[0]:.1f}%)")
+    ax_pca.set_ylabel(f"PC2 ({var_pct[1]:.1f}%)")
+    ax_pca.grid(True, alpha=0.3)
+    ax_pca.legend(loc="best", fontsize=8.5)
+
+    # Bottom Row: Separate Blockage % Profile per Material (Clay | Leaf | Stone)
+    mat_start_num = 4 if is_multi_mat else 3
+    for idx_m, mat_name in enumerate(mats):
+        _plot_pct_profile(
+            mat_axes[idx_m],
+            sub[sub["sediment_type"] == mat_name],
+            f"{mat_start_num + idx_m}. {mat_name} — Blockage % Profile (Solid = Early, Dashed = Late)",
+        )
+
+    fig.savefig(out_png_path, dpi=140, bbox_inches="tight")
     plt.close(fig)
-    return True
 
 
 def select_folders_interactive(logged_root: str) -> list:
@@ -373,14 +470,13 @@ def build_databases(folders: list, baseline_path: str, out_root: str) -> None:
     fs_base = estimate_fs(base_df)
     base_stats = precompute_baseline_stats(base_df, fs_base)
 
-    # Prepare output directories (tabular/, tabular_raw/, spectrogram/)
+    # Prepare output directories (tabular/, tabular_raw/, stft_features/)
     tabular_dir = os.path.join(out_root, "tabular")
     tabular_raw_dir = os.path.join(out_root, "tabular_raw")
-    spec_dir = os.path.join(out_root, "spectrogram")
-    spec_img_dir = os.path.join(spec_dir, "images")
+    stft_dir = os.path.join(out_root, "stft_features")
     os.makedirs(tabular_dir, exist_ok=True)
     os.makedirs(tabular_raw_dir, exist_ok=True)
-    os.makedirs(spec_img_dir, exist_ok=True)
+    os.makedirs(stft_dir, exist_ok=True)
 
     # Collect CSV files from selected folders
     csv_entries = []
@@ -399,7 +495,7 @@ def build_databases(folders: list, baseline_path: str, out_root: str) -> None:
 
     tabular_rows = []
     raw_tabular_dfs = []
-    spec_rows = []
+    stft_rows = []
     tof_summary = []
 
     for trial_folder, fpath in csv_entries:
@@ -502,25 +598,32 @@ def build_databases(folders: list, baseline_path: str, out_root: str) -> None:
                     "blockage_percent": meta["blockage_percent"],
                 })
 
-            # --- B) Stitched Spectrogram PNG (1 axis-free PNG per repeat) ---
-            img_filename = f"{sample_id}_rep{r_idx}.png"
-            img_full_path = os.path.join(spec_img_dir, img_filename)
-            save_stitched_spectrogram_png(sig_r, step_ids, fs, img_full_path)
-
-            spec_rows.append({
-                "image_path": f"images/{img_filename}",
+            # --- B) Band-Pooled STFT Features (1 wide row per repeat: 16 early + 16 late dB) ---
+            stft_row = {
                 "sample_id": sample_id,
                 "trial_folder": trial_folder,
                 "repeat_id": r_idx,
-                "position_tof_m": rep_tof_m,
-                "position_true_m": meta["position_true_m"],
-                "position_label": meta["position_label"],
-                "sediment_type": meta["sediment_type"],
-                "blockage_percent": meta["blockage_percent"],
-            })
+            }
+            for s in range(1, 17):
+                f_hz = 300 + 100 * (s - 1)
+                idx = np.where(step_ids == s)[0]
+                if len(idx) > 0:
+                    e_db, l_db = compute_step_stft_bands(sig_r, int(idx[0]), float(f_hz), fs)
+                    e_delta = e_db - base_stats["stft_early_base"].get(s, e_db)
+                    l_delta = l_db - base_stats["stft_late_base"].get(s, l_db)
+                else:
+                    e_delta, l_delta = 0.0, 0.0
+                stft_row[f"stft_early_db_{f_hz}Hz"] = round(e_delta, 4)
+                stft_row[f"stft_late_db_{f_hz}Hz"] = round(l_delta, 4)
+            stft_row["position_tof_m"] = rep_tof_m
+            stft_row["position_true_m"] = meta["position_true_m"]
+            stft_row["position_label"] = meta["position_label"]
+            stft_row["sediment_type"] = meta["sediment_type"]
+            stft_row["blockage_percent"] = meta["blockage_percent"]
+            stft_rows.append(stft_row)
 
-    # Write Tabular Databases
-    print("[3/4] Writing /database/tabular, /database/tabular_raw, and /database/spectrogram...")
+    # Write Tabular & STFT Databases
+    print("[3/4] Writing /database/tabular, /database/tabular_raw, and /database/stft_features...")
     df_tab = pd.DataFrame(tabular_rows)
     tab_csv_path = os.path.join(tabular_dir, "acoustic_dataset.csv")
     df_tab.to_csv(tab_csv_path, index=False)
@@ -529,10 +632,12 @@ def build_databases(folders: list, baseline_path: str, out_root: str) -> None:
     tab_raw_csv_path = os.path.join(tabular_raw_dir, "acoustic_dataset_raw.csv")
     df_tab_raw.to_csv(tab_raw_csv_path, index=False)
 
-    # Write Spectrogram Index CSV
-    df_spec = pd.DataFrame(spec_rows)
-    spec_csv_path = os.path.join(spec_dir, "spectrogram_index.csv")
-    df_spec.to_csv(spec_csv_path, index=False)
+    df_stft = pd.DataFrame(stft_rows)
+    stft_csv_path = os.path.join(stft_dir, "acoustic_stft_dataset.csv")
+    df_stft.to_csv(stft_csv_path, index=False)
+
+    stft_plot_path = os.path.join(stft_dir, "stft_quick_lookup.png")
+    save_stft_quick_lookup_plot(df_stft, stft_plot_path, db_label=os.path.basename(out_root))
 
     # Print ToF-vs-Reality Validation Summary to console (no extra file in /database)
     print("\n[4/4] ToF-vs-Reality Validation Summary:")
@@ -546,25 +651,42 @@ def build_databases(folders: list, baseline_path: str, out_root: str) -> None:
     print("\n=== BUILD COMPLETE ===")
     print(f"  Tabular DB     : {tab_csv_path} ({len(df_tab)} rows x {len(df_tab.columns)} cols)")
     print(f"  Tabular Raw DB : {tab_raw_csv_path} ({len(df_tab_raw)} rows x {len(df_tab_raw.columns)} cols)")
-    print(f"  Spectrogram DB : {spec_csv_path} ({len(df_spec)} PNGs in {spec_img_dir})")
+    print(f"  STFT Band DB   : {stft_csv_path} ({len(df_stft)} rows x {len(df_stft.columns)} cols)")
+    print(f"  STFT Dashboard : {stft_plot_path}")
+
+
+def infer_db_name(folders: list) -> str:
+    """Auto-derive '<YYYY-MM-DD>-DB' from the first selected folder name."""
+    for f in folders:
+        m = re.match(r"^(\d{4}-\d{2}-\d{2})", f)
+        if m:
+            return f"{m.group(1)}-DB"
+    return "custom-DB"
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Build unified /database/tabular and /database/spectrogram.")
+    parser = argparse.ArgumentParser(description="Build session-scoped /database/<YYYY-MM-DD>-DB/ datasets.")
     parser.add_argument("--folders", nargs="+", default=None, help="Specific folder names inside logged/")
     parser.add_argument("--interactive", action="store_true", help="Interactively choose folders inside logged/")
     parser.add_argument("--baseline", default=DEFAULT_BASELINE, help="Path to clean pipe baseline CSV")
-    parser.add_argument("--out", default="database", help="Output database root directory")
+    parser.add_argument("--out", default="database", help="Root database directory (default: database)")
+    parser.add_argument("--name", default=None, help="Session DB subfolder name (default: auto <YYYY-MM-DD>-DB)")
     args = parser.parse_args()
 
     if args.interactive:
         folders = select_folders_interactive("logged")
+        default_name = infer_db_name(folders)
+        custom_name = input(f"Database folder name inside {args.out}/ [{default_name}]: ").strip()
+        db_name = custom_name if custom_name else default_name
     elif args.folders:
         folders = args.folders
+        db_name = args.name if args.name else infer_db_name(folders)
     else:
         folders = DEFAULT_FOLDERS
+        db_name = args.name if args.name else infer_db_name(folders)
 
-    build_databases(folders=folders, baseline_path=args.baseline, out_root=args.out)
+    target_root = os.path.join(args.out, db_name)
+    build_databases(folders=folders, baseline_path=args.baseline, out_root=target_root)
 
 
 if __name__ == "__main__":

@@ -212,12 +212,16 @@ function [outFigPath, fig] = overlay_figures(figPaths, taskName, showPlot)
 
     numTraces = length(extractedData);
 
-    % Detect whether multiple sediment types are mixed in this graph
+    % Detect whether multiple sediment types are mixed AND each appears at most once
     allLabels = lower({extractedData.label});
-    hasClay   = any(contains(allLabels, 'clay'));
-    hasLeaf   = any(contains(allLabels, 'leaf'));
-    hasStone  = any(contains(allLabels, 'stone') | contains(allLabels, 'sand') | contains(allLabels, 'gravel'));
-    isMultiMaterial = ((hasClay + hasLeaf + hasStone) > 1);
+    isBaseAll = contains(allLabels, 'base') | contains(allLabels, '0%');
+    nonBase   = allLabels(~isBaseAll);
+    nClay     = sum(contains(nonBase, 'clay'));
+    nLeaf     = sum(contains(nonBase, 'leaf'));
+    nStone    = sum(contains(nonBase, 'stone') | contains(nonBase, 'sand') | contains(nonBase, 'gravel'));
+    nOther    = numel(nonBase) - (nClay + nLeaf + nStone);
+    useFixedSedimentColors = ((nClay > 0) + (nLeaf > 0) + (nStone > 0) > 1) && ...
+                             (max([nClay, nLeaf, nStone, nOther]) <= 1);
 
     plotColors     = zeros(numTraces, 3);
     plotLineStyles = cell(1, numTraces);
@@ -225,15 +229,18 @@ function [outFigPath, fig] = overlay_figures(figPaths, taskName, showPlot)
     legendLabels   = cell(1, numTraces);
 
     distinctPalette = [
-        0.15, 0.15, 0.15;  % 1: Charcoal / Baseline
-        0.00, 0.45, 0.75;  % 2: Deep Blue (25% / Front)
-        0.12, 0.65, 0.28;  % 3: Forest Green (50% / Middle)
-        0.92, 0.58, 0.05;  % 4: Amber Gold (75% / Rear)
-        0.85, 0.15, 0.15;  % 5: Ruby Red (100%)
-        0.55, 0.20, 0.70;  % 6: Purple
-        0.00, 0.65, 0.75;  % 7: Cyan
-        0.65, 0.40, 0.15   % 8: Brown
+        0.00, 0.45, 0.75;  % 1: Deep Blue
+        0.12, 0.65, 0.28;  % 2: Forest Green
+        0.92, 0.50, 0.05;  % 3: Vivid Amber
+        0.85, 0.15, 0.15;  % 4: Ruby Red
+        0.55, 0.20, 0.70;  % 5: Crimson Violet
+        0.00, 0.65, 0.75;  % 6: Cyan / Teal
+        0.82, 0.22, 0.58;  % 7: Magenta
+        0.58, 0.34, 0.12;  % 8: Saddle Brown
+        0.50, 0.58, 0.10;  % 9: Olive
+        0.12, 0.22, 0.55   % 10: Navy
     ];
+    nonBaseColorIdx = 0;
 
     for k = 1:numTraces
         name = lower(extractedData(k).label);
@@ -279,11 +286,11 @@ function [outFigPath, fig] = overlay_figures(figPaths, taskName, showPlot)
         legendLabels{k} = strrep(lbl, '_', ' ');
 
         % --- Color Assignment ---
-        if isMultiMaterial
-            % Rule 1: Mixed Sediments in 1 graph -> Enforce Sediment Color Code
-            if isBase
-                plotColors(k, :) = [0.15, 0.15, 0.15]; % Baseline Black
-            elseif contains(name, 'clay')
+        if isBase
+            plotColors(k, :) = [0.15, 0.15, 0.15]; % Baseline Black
+        elseif useFixedSedimentColors
+            % Rule 1: 1 trace per sediment type -> Enforce Sediment Color Code
+            if contains(name, 'clay')
                 cBase = [0.90, 0.45, 0.08]; % Orange
                 plotColors(k, :) = cBase * (0.65 + 0.35 * posFrac);
             elseif contains(name, 'leaf')
@@ -296,30 +303,9 @@ function [outFigPath, fig] = overlay_figures(figPaths, taskName, showPlot)
                 plotColors(k, :) = [0.55, 0.20, 0.70]; % Purple
             end
         else
-            % Rule 2: Single Sediment in 1 graph -> Distinct High-Contrast Colors
-            if isBase
-                plotColors(k, :) = [0.15, 0.15, 0.15]; % Baseline Black
-            elseif isPos
-                if contains(name, 'front')
-                    plotColors(k, :) = [0.00, 0.45, 0.75]; % Deep Blue
-                elseif contains(name, 'middle') || contains(name, 'mid')
-                    plotColors(k, :) = [0.90, 0.48, 0.05]; % Vivid Amber
-                else
-                    plotColors(k, :) = [0.55, 0.18, 0.60]; % Crimson Violet
-                end
-            else
-                if contains(name, '25')
-                    plotColors(k, :) = [0.00, 0.45, 0.75]; % Deep Blue
-                elseif contains(name, '50')
-                    plotColors(k, :) = [0.12, 0.65, 0.28]; % Forest Green
-                elseif contains(name, '75')
-                    plotColors(k, :) = [0.92, 0.58, 0.05]; % Amber Gold
-                elseif contains(name, '100')
-                    plotColors(k, :) = [0.85, 0.15, 0.15]; % Ruby Red
-                else
-                    plotColors(k, :) = distinctPalette(mod(k-1, size(distinctPalette, 1)) + 1, :);
-                end
-            end
+            % Rule 2: Multiple traces per sediment or single sediment -> Unique high-contrast color per trace
+            nonBaseColorIdx = nonBaseColorIdx + 1;
+            plotColors(k, :) = distinctPalette(mod(nonBaseColorIdx - 1, size(distinctPalette, 1)) + 1, :);
         end
     end
 

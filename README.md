@@ -15,7 +15,7 @@ A dual-engine platform for acoustic pipe inspection, integrating MATLAB hardware
   - [MATLAB Search Path](#2-matlab-search-path-setup)
 - [MATLAB Workflow: Hardware Acquisition & Signal Processing](#matlab-workflow-hardware-acquisition--signal-processing)
 - [Python Workflow: Physics-Guided Machine Learning](#python-workflow-physics-guided-machine-learning)
-- [Unified ML & Spectrogram Database (`database/`)](#unified-ml--spectrogram-database-database)
+- [Unified ML Database (`database/`)](#unified-ml-database-database)
 - [Directory Structure](#directory-structure)
 - [Data Schemas](#data-schemas)
 - [Acoustic Physics Reference](#acoustic-physics-reference)
@@ -105,21 +105,28 @@ flowchart LR
 
 ---
 
-## Unified ML & Spectrogram Database (`database/`)
+## Unified ML Database (`database/`)
 
-[`build_database.py`](build_database.py) consolidates selected trial folders from `logged/` into two machine-learning-ready databases inside [`database/`](database/), with all zero/silence rows (`Step_ID == 0`) strictly removed.
+[`build_database.py`](build_database.py) consolidates selected trial folders from `logged/` into session-scoped ML databases inside [`database/`](database/), with all zero/silence rows (`Step_ID == 0`) strictly removed. For a standalone column index inside the data folder, see [`database/HEADER.txt`](database/HEADER.txt).
 
-### Generating or Updating the Database
+### Generating or Updating a Session Database
+Each session is saved in its own subfolder `database/<YYYY-MM-DD>-DB/` (auto-named from the selected folder date, or overridden with `--name`) so different rooms/setups never mix accidentally:
 ```powershell
-# Default: structured 2026-11-08 dataset (Baseline + exp-01 + exp-02 -> 19 files)
+# Default: structured 2026-11-08 dataset -> database/2026-11-08-DB/
 .venv\Scripts\python.exe build_database.py
 
-# Interactive folder picker (select any combination of folders inside logged/)
+# Interactive folder picker (select logged/ folders and DB name)
 .venv\Scripts\python.exe build_database.py --interactive
 
-# Explicit folder list and optional baseline override
-.venv\Scripts\python.exe build_database.py --folders 2026-11-08-baseline 2026-11-08-exp-01-sediment-type 2026-11-08-exp-02-sediment-area
+# Explicit session build (e.g. 2026-12-08 -> database/2026-12-08-DB/)
+.venv\Scripts\python.exe build_database.py --folders 2026-12-08-baseline 2026-12-08-stone-exp --baseline logged/2026-12-08-baseline/sound_sample_01_baseline.csv
 ```
+
+| Session Folder | Scope | STFT Rows (`1 row/repeat`) |
+| :--- | :--- | :---: |
+| `database/2026-11-08-DB/` | Closed-room loose sediment (`Baseline` + `Clay`, `Stone`, `Leaf`; 19 files) | `190 × 40` |
+| `database/2026-12-08-DB/` | Open-space container `Stone` (`25/50/75% × Front/Mid/Rear`; 10 files) | `100 × 40` |
+| `database/merged-1108-1208-DB/` | Combined `11-08` + `12-08` (each normalized to its own baseline; adds `session` col) | `290 × 41` |
 
 ### 1. Tabular Database (`database/tabular/acoustic_dataset.csv`)
 Each row represents **1 active frequency step of 1 repeat** (`19 files × 10 repeats × 16 steps = 3,040 rows`; all `Step_ID == 0` silence rows deleted). When training tabular models, always split train/test folds using `GroupKFold` grouped by `sample_id` to prevent repeat-level data leakage.
@@ -148,10 +155,12 @@ Retains **every raw time-series sample** where `Step_ID > 0` without per-step RM
 - **`delta_amplitude`**: Sample-by-sample difference against the clean pipe baseline (`Amp_Avg_test - Amp_Avg_baseline`).
 - **`fft_amplitude`**, **`frequency_step_hz`**, **`fft_peak_freq_hz`**, **`position_tof_m`**, **`position_true_m`**, **`sediment_type`**, **`blockage_percent`**: Same physical definitions as above, attached to each active sample of its parent step.
 
-### 3. Spectrogram Database (`database/spectrogram/`)
-Provides a continuous time-frequency representation for CNN/vision models without dead silence gaps:
-- **`images/<sample_id>_rep<r>.png`** (`190` axis-free `320×224` PNGs): For each repeat, each step's $50\text{ ms}$ echo window (`[onset - 5 ms, onset + 45 ms]`) is stitched sequentially across all 16 steps into a continuous $0.80\text{ s}$ waveform, transformed via Hann-windowed STFT (`nperseg=1024`, `noverlap=896`, `nfft=2048`), cropped to $0\text{--}2500\text{ Hz}$, and rendered on a fixed global `[-60, 0] dB` scale.
-- **`spectrogram_index.csv`**: Manifest mapping each `image_path` to `sample_id`, `trial_folder`, `repeat_id`, `position_tof_m`, `position_true_m`, `sediment_type`, and `blockage_percent`.
+### 3. Band-Pooled STFT Database (`database/stft_features/acoustic_stft_dataset.csv`)
+Wide-format **Baseline-Normalized Time-Frequency Sub-Band Pooling** table (**1 row = 1 repeat of 1 recording**, `190 rows × 40 cols`), combining all 16 frequencies and echo decay dynamics using exact physical round-trip windows ($t_1 = \frac{2L}{c} \approx 12.0\text{ ms}$ for $L = 2.08\text{ m}$):
+- **`stft_early_db_300Hz` ... `stft_early_db_1800Hz`** (16 cols): Baseline-normalized mean STFT $\Delta\text{dB}$ in the early reflection window (`[0, t_1] = [0, 12.0 ms]`, direct wave + 1st bounce).
+- **`stft_late_db_300Hz` ... `stft_late_db_1800Hz`** (16 cols): Baseline-normalized mean STFT $\Delta\text{dB}$ in the late reverberation window (`[t_1, 3 t_1] = [12.0, 36.1 ms]`, bounces 2 & 3 decay tail).
+- **`position_tof_m`**, **`position_true_m`**, **`position_label`**, **`sediment_type`**, **`blockage_percent`**, **`sample_id`**, **`trial_folder`**, **`repeat_id`**.
+- **`stft_quick_lookup.png`**: Auto-generated `2×3` visual dashboard (`Early | Late | PCA` on top; separate `Clay | Leaf | Stone` blockage `%` profiles on bottom) saved alongside the CSV on every build.
 
 ---
 
@@ -178,10 +187,12 @@ FRA362-Acoustic-Wave-Analyze-System/
 ├── setup_env.ps1 / .bat / .sh                    <-- Automated virtual environment setup scripts
 ├── CONTEXT.md / README.md                        <-- System specifications and primary documentation
 │
-├── database/                                     <-- Unified ML-ready datasets generated by build_database.py
-│   ├── tabular/acoustic_dataset.csv              <-- Step-per-repeat tabular dataset (zero silence rows removed)
-│   ├── tabular_raw/acoustic_dataset_raw.csv      <-- Unscreened raw time-sample dataset (Step_ID > 0 only)
-│   └── spectrogram/                              <-- Stitched 16-step PNG spectrograms + spectrogram_index.csv
+├── database/                                     <-- Session-scoped ML datasets generated by build_database.py
+│   ├── HEADER.txt                                <-- Standalone database index & complete column header reference
+│   └── <YYYY-MM-DD>-DB/                          <-- e.g. 2026-11-08-DB/, 2026-12-08-DB/, merged-1108-1208-DB/
+│       ├── stft_features/                        <-- Wide band-pooled STFT CSV + auto 2x3 stft_quick_lookup.png
+│       ├── tabular/acoustic_dataset.csv          <-- Step-per-repeat tabular dataset (zero silence rows removed)
+│       └── tabular_raw/acoustic_dataset_raw.csv  <-- Unscreened raw time-sample dataset (Step_ID > 0 only)
 │
 ├── docs/                                         <-- Technical documentation and reference assets
 │   ├── markdown-file/                            <-- Extended markdown guides & physics derivations
