@@ -10,9 +10,9 @@ Generates ML-ready tabular databases under /database:
      - Wide band-pooled STFT early/late echo dataset (1 row = 1 repeat)
 
 Usage:
-  python build_database.py                          # Default structured 2026-11-08 folders
-  python build_database.py --interactive            # Choose logged/ folders interactively
-  python build_database.py --folders <f1> <f2> ...  # Explicit folder names under logged/
+  python build_database.py                          # Interactive folder & same-day baseline picker
+  python build_database.py --folders <f1> <f2> ...  # Explicit folder names (auto-detects same-day baseline)
+  python build_database.py --calibrate <empty.csv> <thickplate.csv>  # 2-shot session calibration gate
 """
 
 import argparse
@@ -23,7 +23,8 @@ import numpy as np
 import pandas as pd
 from scipy.signal import hilbert, spectrogram
 import matplotlib
-matplotlib.use("Agg")
+if "inline" not in matplotlib.get_backend().lower() and __name__ == "__main__":
+    matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 
@@ -35,13 +36,6 @@ T_LATE_END_MS = 3.0 * T_ROUNDTRIP_MS                              # ~36.07 ms (b
 FS_DEFAULT = 44100      # Hz
 N_FFT = 8192            # ~5.38 Hz continuous frequency bin resolution
 
-DEFAULT_FOLDERS = [
-    "2026-11-08-baseline",
-    "2026-11-08-exp-01-sediment-type",
-    "2026-11-08-exp-02-sediment-area",
-]
-DEFAULT_BASELINE = os.path.join("logged", "2026-11-08-baseline", "sound_sample_baseline.csv")
-
 # Ground-truth tape-measured distances along the pipe rig (meters)
 POSITION_MAP_M = {
     "front": 0.52,
@@ -51,13 +45,57 @@ POSITION_MAP_M = {
 }
 
 
+def find_session_baseline(folders: list = None, logged_root: str = "logged") -> str:
+    """Auto-locate the same-day empty-pipe baseline CSV (never hardcodes legacy 11-08)."""
+    candidate_dirs = []
+    if folders:
+        # 1. Any *baseline* folder explicitly included in folders
+        for f in folders:
+            if "baseline" in f.lower():
+                candidate_dirs.append(os.path.join(logged_root, f))
+        # 2. Matching YYYY-MM-DD-baseline folder for the first dated folder
+        for f in folders:
+            m = re.match(r"^(\d{4}-\d{2}-\d{2})", f)
+            if m:
+                d_base = os.path.join(logged_root, f"{m.group(1)}-baseline")
+                if os.path.isdir(d_base) and d_base not in candidate_dirs:
+                    candidate_dirs.append(d_base)
+
+    # 3. Fallback: newest *baseline* folder in logged/
+    if os.path.isdir(logged_root):
+        all_base_dirs = sorted(
+            [os.path.join(logged_root, d) for d in os.listdir(logged_root)
+             if os.path.isdir(os.path.join(logged_root, d)) and "baseline" in d.lower()],
+            reverse=True,
+        )
+        for d in all_base_dirs:
+            if d not in candidate_dirs:
+                candidate_dirs.append(d)
+
+    for d in candidate_dirs:
+        csvs = sorted(glob.glob(os.path.join(d, "*.csv")))
+        # Prefer empty/baseline CSVs that are NOT container controls
+        clean = [c for c in csvs if "container" not in os.path.basename(c).lower()
+                 and ("empty" in os.path.basename(c).lower() or "base" in os.path.basename(c).lower())]
+        if clean:
+            return clean[0]
+        if csvs:
+            return csvs[0]
+
+    raise FileNotFoundError(f"No session baseline CSV found under '{logged_root}'. Pass --baseline explicitly.")
+
+
 def parse_sample_metadata(sample_name: str, trial_folder: str) -> dict:
     """Parse sediment_type, blockage_percent, and position_true_m from sample/folder name."""
     name_l = sample_name.lower()
     folder_l = trial_folder.lower()
 
     # 1. Sediment type
-    if "baseline" in name_l or "base_line" in name_l or "baseline" in folder_l:
+    if "container" in name_l:
+        sediment_type = "EmptyContainer"
+    elif "thickplate" in name_l or "plate" in name_l:
+        sediment_type = "Thickplate"
+    elif "empty" in name_l or "baseline" in name_l or "base_line" in name_l or "baseline" in folder_l:
         sediment_type = "Baseline"
     elif "clay" in name_l:
         sediment_type = "Clay"
@@ -184,8 +222,15 @@ def precompute_baseline_stats(base_df: pd.DataFrame, fs: int) -> dict:
         if len(idx) == 0:
             continue
         seg = sig_b[idx]
-        rms_by_step[s] = float(np.sqrt(np.mean(seg ** 2))) + 1e-12
         raw_by_step[s] = seg.copy()
+
+        # Peak-aligned +/-5 ms burst window (immune to 0.5-1 ms soundcard clock drift)
+        i0 = idx[0]
+        w1 = max(0, i0 - n_align)
+        w2 = min(len(sig_b), idx[-1] + n_align)
+        pk = w1 + int(np.argmax(np.abs(sig_b[w1:w2])))
+        b_seg = sig_b[max(0, pk - n_align) : min(len(sig_b), pk + n_align)]
+        rms_by_step[s] = float(np.sqrt(np.mean(b_seg ** 2))) + 1e-12
 
         freq_hz = 300.0 + 100.0 * (s - 1)
         e_db, l_db = compute_step_stft_bands(sig_b, int(idx[0]), freq_hz, fs)
@@ -193,10 +238,6 @@ def precompute_baseline_stats(base_df: pd.DataFrame, fs: int) -> dict:
         stft_late_base[s] = l_db
 
         # Peak-aligned Hilbert envelope window for ToF differential
-        i0 = idx[0]
-        w1 = max(0, i0 - n_align)
-        w2 = min(len(sig_b), i0 + n_align)
-        pk = w1 + int(np.argmax(np.abs(sig_b[w1:w2])))
         s1 = max(0, pk - n_pre)
         s2 = min(len(sig_b), pk + n_post)
         win_sig = sig_b[s1:s2]
@@ -221,6 +262,7 @@ def compute_tof_position_m(
     base_stats: dict,
     fs: int,
     is_baseline: bool = False,
+    min_echo_amp: float = 0.0,
 ) -> float:
     """
     Estimate obstacle distance x = c * t_echo / 2 (meters) from the
@@ -272,6 +314,9 @@ def compute_tof_position_m(
 
     peak_idx = int(np.argmax(mean_diff))
     peak_val = float(mean_diff[peak_idx])
+    # Optional minimum echo-height gate (default 0.0 so porous Leaf/Stone echoes at 0.013-0.034 FS are preserved)
+    if min_echo_amp > 0.0 and peak_val < min_echo_amp:
+        return 0.0
     # Walk backward from peak to the 45% leading edge to remove pulse rise-time bias
     edge_idx = peak_idx
     while edge_idx > 0 and mean_diff[edge_idx] > 0.45 * peak_val:
@@ -563,11 +608,16 @@ def build_databases(folders: list, baseline_path: str, out_root: str) -> None:
                 rep_tof_m = sample_tof_m
 
             # --- A) Tabular rows: strictly Step_ID > 0 (delete all 0 silence data) ---
+            n_align = base_stats["n_align"]
             for s in range(1, 17):
                 idx = np.where(step_ids == s)[0]
                 if len(idx) == 0:
                     continue
-                seg = sig_r[idx]
+                # Peak-aligned +/-5 ms burst window (immune to 0.5-1 ms soundcard clock drift)
+                w1 = max(0, int(idx[0]) - n_align)
+                w2 = min(len(sig_r), int(idx[-1]) + n_align)
+                pk = w1 + int(np.argmax(np.abs(sig_r[w1:w2])))
+                seg = sig_r[max(0, pk - n_align) : min(len(sig_r), pk + n_align)]
                 amp_rms = float(np.sqrt(np.mean(seg ** 2)))
                 amp_peak = float(np.max(np.abs(seg)))
                 freq_step = float(np.median(freq_col[idx]))
@@ -664,29 +714,92 @@ def infer_db_name(folders: list) -> str:
     return "custom-DB"
 
 
+def verify_session_calibration(empty_csv: str, thickplate_csv: str) -> bool:
+    """2-Shot Session Calibration Gate: validates 0% empty pipe + 100% rigid thickplate."""
+    df_e = pd.read_csv(empty_csv)
+    df_p = pd.read_csv(thickplate_csv)
+    fs = estimate_fs(df_e)
+    bs = precompute_baseline_stats(df_e, fs)
+
+    sig_e = df_e["Amp_Avg"].values.astype(np.float64)
+    sig_p = df_p["Amp_Avg"].values.astype(np.float64)
+    st_p = df_p["Step_ID"].values
+
+    peak_e = float(np.max(np.abs(sig_e)))
+    tof_m = compute_tof_position_m(sig_p, st_p, bs, fs, is_baseline=False)
+
+    # Compute Peak dE and STFT Early (1200-1800 Hz)
+    n_pre, n_post, n_align = bs["n_pre"], bs["n_post"], bs["n_align"]
+    t_ms = (np.arange(n_pre + n_post) - n_pre) / fs * 1000.0
+    echo_mask = (t_ms >= 2.2) & (t_ms <= 11.2)
+    stack, early_hi = [], []
+    for s in range(7, 17):
+        idx = np.where(st_p == s)[0]
+        if len(idx) == 0:
+            continue
+        w1, w2 = max(0, int(idx[0]) - n_align), min(len(sig_p), int(idx[-1]) + n_align)
+        pk = w1 + int(np.argmax(np.abs(sig_p[w1:w2])))
+        win = sig_p[pk - n_pre : pk + n_post]
+        if len(win) == n_pre + n_post:
+            stack.append(np.maximum(0.0, np.abs(hilbert(win)) - bs["env_by_step"][s])[echo_mask])
+        if s >= 10:
+            f_hz = 300.0 + 100.0 * (s - 1)
+            e_t, _ = compute_step_stft_bands(sig_p, int(idx[0]), f_hz, fs)
+            early_hi.append(e_t - bs["stft_early_base"][s])
+
+    md = np.mean(stack, axis=0)
+    k = max(1, int(round(0.0003 * fs)))
+    md = np.convolve(md, np.ones(k) / k, mode="same")
+    pk_de = float(np.max(md))
+    mean_early = float(np.mean(early_hi))
+
+    meta_p = parse_sample_metadata(os.path.splitext(os.path.basename(thickplate_csv))[0], "")
+    true_m = meta_p["position_true_m"] if pd.notna(meta_p["position_true_m"]) else 1.64
+
+    ok_drive = 0.25 <= peak_e <= 0.98
+    ok_tof = abs(tof_m - true_m) <= 0.20
+    ok_echo = pk_de >= 0.30
+    ok_early = mean_early >= 3.0
+    passed = ok_drive and ok_tof and ok_echo and ok_early
+
+    print("\n=== 2-SHOT SESSION CALIBRATION GATE ===")
+    print(f"  Anchor 0 (Empty)      : {empty_csv}")
+    print(f"  Anchor 1 (Thickplate) : {thickplate_csv} (expected {true_m:.2f} m)")
+    print(f"  1. Drive Level (Empty): {peak_e:.3f} FS  [0.25..0.98] -> {'PASS' if ok_drive else 'FAIL'}")
+    print(f"  2. Thickplate ToF     : {tof_m:.3f} m   [err {abs(tof_m-true_m)*100:.1f} cm <= 20 cm] -> {'PASS' if ok_tof else 'FAIL'}")
+    print(f"  3. Thickplate Peak dE : {pk_de:.4f} FS [>= 0.30 FS]  -> {'PASS' if ok_echo else 'FAIL'}")
+    print(f"  4. STFT Early 12-18Hz : {mean_early:+.2f} dB  [>= +3.0 dB]  -> {'PASS' if ok_early else 'FAIL'}")
+    print(f"  >>> OVERALL SESSION STATUS: {'PASS (READY TO RECORD)' if passed else 'FAIL (CHECK RIG)'}")
+    return passed
+
+
 def main():
     parser = argparse.ArgumentParser(description="Build session-scoped /database/<YYYY-MM-DD>-DB/ datasets.")
     parser.add_argument("--folders", nargs="+", default=None, help="Specific folder names inside logged/")
     parser.add_argument("--interactive", action="store_true", help="Interactively choose folders inside logged/")
-    parser.add_argument("--baseline", default=DEFAULT_BASELINE, help="Path to clean pipe baseline CSV")
+    parser.add_argument("--baseline", default=None, help="Path to clean pipe baseline CSV (default: auto same-day)")
     parser.add_argument("--out", default="database", help="Root database directory (default: database)")
     parser.add_argument("--name", default=None, help="Session DB subfolder name (default: auto <YYYY-MM-DD>-DB)")
+    parser.add_argument("--calibrate", nargs=2, metavar=("EMPTY_CSV", "THICKPLATE_CSV"),
+                        help="Run 2-shot session calibration gate (empty + thickplate)")
     args = parser.parse_args()
 
-    if args.interactive:
+    if args.calibrate:
+        verify_session_calibration(args.calibrate[0], args.calibrate[1])
+        return
+
+    if args.folders:
+        folders = args.folders
+        db_name = args.name if args.name else infer_db_name(folders)
+    else:
         folders = select_folders_interactive("logged")
         default_name = infer_db_name(folders)
         custom_name = input(f"Database folder name inside {args.out}/ [{default_name}]: ").strip()
         db_name = custom_name if custom_name else default_name
-    elif args.folders:
-        folders = args.folders
-        db_name = args.name if args.name else infer_db_name(folders)
-    else:
-        folders = DEFAULT_FOLDERS
-        db_name = args.name if args.name else infer_db_name(folders)
 
+    baseline_path = args.baseline if args.baseline else find_session_baseline(folders)
     target_root = os.path.join(args.out, db_name)
-    build_databases(folders=folders, baseline_path=args.baseline, out_root=target_root)
+    build_databases(folders=folders, baseline_path=baseline_path, out_root=target_root)
 
 
 if __name__ == "__main__":

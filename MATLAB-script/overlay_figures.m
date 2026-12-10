@@ -34,7 +34,7 @@ function [outFigPath, fig] = overlay_figures(figPaths, taskName, showPlot)
         dims = [4, 95; 1, 95];
         defaultName = sprintf('overlay_%s', char(datetime('now', 'Format', 'yyyyMMdd_HHmmss')));
         definput = {
-            'analyze/2026-11-08-baseline/sound_sample_baseline/frequency.fig, analyze/2026-11-08-exp-02-sediment-area/sound_sample_clay_25_h_middle/frequency.fig, analyze/2026-11-08-exp-02-sediment-area/sound_sample_clay_50_h_middle/frequency.fig', ...
+            'analyze/2026-12-08-baseline/sound_sample_01_baseline/frequency.fig, analyze/2026-12-08-stone-exp/sound_sample_stone_25_h_middle/frequency.fig, analyze/2026-12-08-stone-exp/sound_sample_stone_50_h_middle/frequency.fig, analyze/2026-12-08-stone-exp/sound_sample_stone_75_h_middle/frequency.fig', ...
             defaultName
         };
         opts.Resize = 'on';

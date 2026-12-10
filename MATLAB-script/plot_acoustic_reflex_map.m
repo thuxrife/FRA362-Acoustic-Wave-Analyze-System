@@ -47,7 +47,7 @@ function [outFigPath, fig] = plot_acoustic_reflex_map(inputPaths, taskName)
             defaultName = taskName;
         end
         definput = {
-            'logged/2026-11-08-baseline/sound_sample_baseline.csv, logged/2026-11-08-exp-02-sediment-area/sound_sample_clay_25_h_middle.csv, logged/2026-11-08-exp-02-sediment-area/sound_sample_clay_50_h_middle.csv, logged/2026-11-08-exp-02-sediment-area/sound_sample_clay_75_h_middle.csv, logged/2026-11-08-exp-01-sediment-type/sound_sample_clay_100_h_middle.csv', ...
+            'logged/2026-12-08-baseline/sound_sample_01_baseline.csv, logged/2026-12-08-stone-exp/sound_sample_stone_25_h_middle.csv, logged/2026-12-08-stone-exp/sound_sample_stone_50_h_middle.csv, logged/2026-12-08-stone-exp/sound_sample_stone_75_h_middle.csv', ...
             defaultName
         };
         opts.Resize = 'on';
@@ -109,19 +109,33 @@ function [outFigPath, fig] = plot_acoustic_reflex_map(inputPaths, taskName)
             error('No logged CSV files found in "%s".', trialLoggedDir);
         end
 
-        baseIdx = find(contains({csvList.name}, 'base', 'IgnoreCase', true), 1);
+        baseIdx = find(contains({csvList.name}, {'base', 'empty'}, 'IgnoreCase', true) & ~contains({csvList.name}, 'container', 'IgnoreCase', true), 1);
         if ~isempty(baseIdx)
             baseCsvPath = fullfile(trialLoggedDir, csvList(baseIdx).name);
             baseShortName = strrep(csvList(baseIdx).name, '.csv', '');
-            testFiles = csvList(~contains({csvList.name}, 'base', 'IgnoreCase', true));
-        elseif exist(fullfile('logged', '2026-11-08-baseline', 'sound_sample_baseline.csv'), 'file')
-            baseCsvPath = fullfile('logged', '2026-11-08-baseline', 'sound_sample_baseline.csv');
-            baseShortName = 'sound_sample_baseline';
-            testFiles = csvList;
+            testFiles = csvList(setdiff(1:length(csvList), baseIdx));
         else
-            baseCsvPath = fullfile(trialLoggedDir, csvList(1).name);
-            baseShortName = strrep(csvList(1).name, '.csv', '');
-            testFiles = csvList(2:end);
+            % Auto-locate matching date baseline folder (e.g. YYYY-MM-DD-baseline) or latest baseline
+            baseCsvPath = '';
+            dateTok = regexp(trialName, '^(\d{4}-\d{2}-\d{2})', 'tokens', 'once');
+            if ~isempty(dateTok)
+                sameDayDir = fullfile('logged', [dateTok{1} '-baseline']);
+                cList = dir(fullfile(sameDayDir, '*.csv'));
+                for ci = 1:length(cList)
+                    if ~contains(cList(ci).name, 'container', 'IgnoreCase', true)
+                        baseCsvPath = fullfile(sameDayDir, cList(ci).name);
+                        baseShortName = strrep(cList(ci).name, '.csv', '');
+                        break;
+                    end
+                end
+            end
+            if ~isempty(baseCsvPath)
+                testFiles = csvList;
+            else
+                baseCsvPath = fullfile(trialLoggedDir, csvList(1).name);
+                baseShortName = strrep(csvList(1).name, '.csv', '');
+                testFiles = csvList(2:end);
+            end
         end
 
         numTests = min(6, length(testFiles));

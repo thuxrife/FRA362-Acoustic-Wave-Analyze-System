@@ -693,14 +693,30 @@ function record_acoustic_sample()
                     set(btnRecord, 'String', 'STOP CALIBRATION', 'BackgroundColor', cAccentRed, 'Enable', 'on');
                     drawnow;
 
-                    % Load full Nov 08 Baseline waveform, target peak, 16-step curve, and stitched spectrogram
+                    % Auto-load latest session empty-pipe baseline waveform, target peak, 16-step curve, and stitched spectrogram
                     refPeak      = 0.624;
                     refTime      = [];
                     refSig       = [];
                     refStepFreqs = (300:100:1800)';
                     refStepAmps  = nan(16, 1);
                     refSpecDB    = [];
-                    refCsv = fullfile('logged', '2026-11-08-baseline', 'sound_sample_baseline.csv');
+                    refCsv       = '';
+                    baseDirs = dir(fullfile('logged', '*-baseline*'));
+                    baseDirs = baseDirs([baseDirs.isdir]);
+                    if ~isempty(baseDirs)
+                        [~, bOrd] = sort({baseDirs.name}, 'descend');
+                        for bdIdx = bOrd
+                            candFiles = dir(fullfile('logged', baseDirs(bdIdx).name, '*.csv'));
+                            for cfIdx = 1:length(candFiles)
+                                cName = lower(candFiles(cfIdx).name);
+                                if ~contains(cName, 'container') && (contains(cName, 'empty') || contains(cName, 'base'))
+                                    refCsv = fullfile('logged', baseDirs(bdIdx).name, candFiles(cfIdx).name);
+                                    break;
+                                end
+                            end
+                            if ~isempty(refCsv), break; end
+                        end
+                    end
 
                     if exist(refCsv, 'file')
                         try

@@ -1,4 +1,4 @@
-function plot_physical_experiments(expChoice)
+function plot_physical_experiments(expChoice, sessionDate)
 %% Automated Physical Experiments Plotter & Runner
 % Generates all standardized figures for the 3 defined physical experiments:
 %
@@ -18,29 +18,49 @@ function plot_physical_experiments(expChoice)
 %       - Destination: analyze/envelope/amplitude/, analyze/overlay/frequency/, analyze/envelope/spectrogram/
 %
 % Usage:
-%   plot_physical_experiments()         % Interactive mode selection or run all
-%   plot_physical_experiments(1)        % Run only Exp 1 (ToF)
-%   plot_physical_experiments(2)        % Run only Exp 2 (Porous vs Non-Porous)
-%   plot_physical_experiments(3)        % Run only Exp 3 (Area Blockage)
-%   plot_physical_experiments('all')    % Run all 3 experiments in batch
+%   plot_physical_experiments()                     % Interactive mode selection (auto-detects latest session)
+%   plot_physical_experiments(1, '2026-12-09')      % Run Exp 1 on a specific session date
+%   plot_physical_experiments('all', '2026-12-09')  % Run all 3 experiments in batch
 
     scriptDir = fileparts(mfilename('fullpath'));
     repoRoot = fileparts(scriptDir);
     if ~isempty(repoRoot), cd(repoRoot); end
     addpath(scriptDir);
 
-    baseCsv = fullfile('logged', '2026-11-08-baseline', 'sound_sample_baseline.csv');
-    baseFreqFig = fullfile('analyze', '2026-11-08-baseline', 'sound_sample_baseline', 'frequency.fig');
-    baseAmpFig = fullfile('analyze', '2026-11-08-baseline', 'sound_sample_baseline', 'amplitude.fig');
-
-    exp1Logged = fullfile('logged', '2026-11-08-exp-01-sediment-type');
-    exp2Logged = fullfile('logged', '2026-11-08-exp-02-sediment-area');
-    exp1Analyze = fullfile('analyze', '2026-11-08-exp-01-sediment-type');
-    exp2Analyze = fullfile('analyze', '2026-11-08-exp-02-sediment-area');
-
-    if ~exist(baseCsv, 'file')
-        error('Baseline file "%s" not found. Record or log baseline first.', baseCsv);
+    % Auto-detect latest session date from logged/*-baseline if not supplied
+    if nargin < 2 || isempty(sessionDate)
+        bDirs = dir(fullfile('logged', '*-baseline'));
+        bDirs = bDirs([bDirs.isdir]);
+        if isempty(bDirs)
+            error('No YYYY-MM-DD-baseline folder found under logged/. Record a session baseline first.');
+        end
+        [~, ord] = sort({bDirs.name}, 'descend');
+        sessionDate = regexprep(bDirs(ord(1)).name, '-baseline$', '');
     end
+
+    baseDirLogged = fullfile('logged', [sessionDate '-baseline']);
+    baseCsvList = dir(fullfile(baseDirLogged, '*.csv'));
+    baseCsv = '';
+    baseName = '';
+    for k = 1:length(baseCsvList)
+        nm = lower(baseCsvList(k).name);
+        if ~contains(nm, 'container') && (contains(nm, 'empty') || contains(nm, 'base'))
+            baseCsv = fullfile(baseDirLogged, baseCsvList(k).name);
+            baseName = strrep(baseCsvList(k).name, '.csv', '');
+            break;
+        end
+    end
+    if isempty(baseCsv)
+        error('No empty/baseline CSV found in "%s".', baseDirLogged);
+    end
+
+    baseFreqFig = fullfile('analyze', [sessionDate '-baseline'], baseName, 'frequency.fig');
+    baseAmpFig = fullfile('analyze', [sessionDate '-baseline'], baseName, 'amplitude.fig');
+
+    exp1Logged = fullfile('logged', [sessionDate '-exp-01-sediment-type']);
+    exp2Logged = fullfile('logged', [sessionDate '-exp-02-sediment-area']);
+    exp1Analyze = fullfile('analyze', [sessionDate '-exp-01-sediment-type']);
+    exp2Analyze = fullfile('analyze', [sessionDate '-exp-02-sediment-area']);
 
     %% 1. Interactive Selection if Option Omitted
     if nargin < 1 || isempty(expChoice)
