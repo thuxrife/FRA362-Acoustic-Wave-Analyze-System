@@ -45,7 +45,7 @@ function [outFigPath, fig] = plot_blockage_analysis(inputPaths, taskName)
             defaultName = taskName;
         end
         definput = {
-            'logged/2026-11-08-baseline/sound_sample_baseline.csv, logged/2026-11-08-exp-02-sediment-area/sound_sample_clay_25_h_middle.csv, logged/2026-11-08-exp-02-sediment-area/sound_sample_clay_50_h_middle.csv, logged/2026-11-08-exp-02-sediment-area/sound_sample_clay_75_h_middle.csv, logged/2026-11-08-exp-01-sediment-type/sound_sample_clay_100_h_middle.csv', ...
+            'logged/2026-12-08-baseline/sound_sample_01_baseline.csv, logged/2026-12-08-stone-exp/sound_sample_stone_25_h_middle.csv, logged/2026-12-08-stone-exp/sound_sample_stone_50_h_middle.csv, logged/2026-12-08-stone-exp/sound_sample_stone_75_h_middle.csv', ...
             defaultName
         };
         opts.Resize = 'on';
