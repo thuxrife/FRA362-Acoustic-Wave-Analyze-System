@@ -1,13 +1,11 @@
 """
 Unified Acoustic ML Database Builder
 ====================================
-Generates ML-ready tabular databases under /database:
-  1. database/tabular/acoustic_dataset.csv
-     - 1 row = 1 active Frequency Step per Repeat (zero silence rows)
-  2. database/tabular_raw/acoustic_dataset_raw.csv
-     - Unscreened active time samples (Step_ID > 0)
-  3. database/stft_features/acoustic_stft_dataset.csv
-     - Wide band-pooled STFT early/late echo dataset (1 row = 1 repeat)
+Generates ML-ready tabular & STFT databases under /database:
+  1. database/<YYYY-MM-DD>-DB/tabular/acoustic_dataset.csv
+     - 1 row = 1 active Frequency Step per individual Repeat (zero silence rows)
+  2. database/<YYYY-MM-DD>-DB/stft_features/acoustic_stft_dataset.csv
+     - Wide band-pooled STFT early/late echo dataset (1 row = 1 individual repeat)
 
 Usage:
   python build_database.py                          # Interactive folder & same-day baseline picker
@@ -21,7 +19,7 @@ import os
 import re
 import numpy as np
 import pandas as pd
-from scipy.signal import hilbert, spectrogram
+from scipy.signal import hilbert, spectrogram, find_peaks
 import matplotlib
 if "inline" not in matplotlib.get_backend().lower() and __name__ == "__main__":
     matplotlib.use("Agg")
@@ -312,11 +310,18 @@ def compute_tof_position_m(
     if k_smooth > 1:
         mean_diff = np.convolve(mean_diff, np.ones(k_smooth) / k_smooth, mode="same")
 
-    peak_idx = int(np.argmax(mean_diff))
-    peak_val = float(mean_diff[peak_idx])
+    global_max = float(np.max(mean_diff))
     # Optional minimum echo-height gate (default 0.0 so porous Leaf/Stone echoes at 0.013-0.034 FS are preserved)
-    if min_echo_amp > 0.0 and peak_val < min_echo_amp:
+    if min_echo_amp > 0.0 and global_max < min_echo_amp:
         return 0.0
+    # First-arrival peak selection (>= 80% of max on strong echoes >= 0.15 FS) prevents 2nd double-bounces
+    # without letting tiny pipe-seam ripples (~0.02 FS) beat weak porous Rear echoes
+    if global_max >= 0.15:
+        pks, _ = find_peaks(mean_diff, distance=max(1, int(round(0.001 * fs))), height=0.80 * global_max)
+        peak_idx = int(pks[0]) if len(pks) > 0 else int(np.argmax(mean_diff))
+    else:
+        peak_idx = int(np.argmax(mean_diff))
+    peak_val = float(mean_diff[peak_idx])
     # Walk backward from peak to the 45% leading edge to remove pulse rise-time bias
     edge_idx = peak_idx
     while edge_idx > 0 and mean_diff[edge_idx] > 0.45 * peak_val:
@@ -515,12 +520,10 @@ def build_databases(folders: list, baseline_path: str, out_root: str) -> None:
     fs_base = estimate_fs(base_df)
     base_stats = precompute_baseline_stats(base_df, fs_base)
 
-    # Prepare output directories (tabular/, tabular_raw/, stft_features/)
+    # Prepare output directories (tabular/, stft_features/)
     tabular_dir = os.path.join(out_root, "tabular")
-    tabular_raw_dir = os.path.join(out_root, "tabular_raw")
     stft_dir = os.path.join(out_root, "stft_features")
     os.makedirs(tabular_dir, exist_ok=True)
-    os.makedirs(tabular_raw_dir, exist_ok=True)
     os.makedirs(stft_dir, exist_ok=True)
 
     # Collect CSV files from selected folders
@@ -539,7 +542,6 @@ def build_databases(folders: list, baseline_path: str, out_root: str) -> None:
     print(f"[2/4] Processing {len(csv_entries)} CSV files from {len(folders)} folder(s)...")
 
     tabular_rows = []
-    raw_tabular_dfs = []
     stft_rows = []
     tof_summary = []
 
@@ -552,10 +554,9 @@ def build_databases(folders: list, baseline_path: str, out_root: str) -> None:
         fs = estimate_fs(df)
         step_ids = df["Step_ID"].values
         freq_col = df["Freq_Input"].values
-        time_col = df["Time_s"].values if "Time_s" in df.columns else np.arange(len(df)) / fs
         rep_cols = get_repeat_columns(df)
 
-        # Compute ensemble-level ToF for console reality validation & raw tabular export
+        # Compute ensemble-level ToF for console reality validation
         avg_sig = df["Amp_Avg"].values.astype(np.float64) if "Amp_Avg" in df.columns else df[rep_cols].mean(axis=1).values
         sample_tof_m = compute_tof_position_m(avg_sig, step_ids, base_stats, fs, is_baseline=is_baseline)
         tof_summary.append({
@@ -567,38 +568,6 @@ def build_databases(folders: list, baseline_path: str, out_root: str) -> None:
             "abs_err_cm": abs(sample_tof_m - meta["position_true_m"]) * 100.0
             if pd.notna(meta["position_true_m"]) and pd.notna(sample_tof_m) else np.nan,
         })
-
-        # --- Raw Tabular Export (unscreened time samples, strictly Step_ID > 0) ---
-        for s in range(1, 17):
-            idx = np.where(step_ids == s)[0]
-            if len(idx) == 0:
-                continue
-            freq_step = int(round(float(np.median(freq_col[idx]))))
-            if freq_step <= 0:
-                continue
-            seg_avg = avg_sig[idx]
-            base_seg = base_stats["raw_by_step"].get(s, np.zeros_like(seg_avg))
-            if len(base_seg) >= len(seg_avg):
-                delta_seg = seg_avg - base_seg[:len(seg_avg)]
-            else:
-                padded_b = np.pad(base_seg, (0, len(seg_avg) - len(base_seg)))
-                delta_seg = seg_avg - padded_b
-            fft_amp_s, fft_freq_s = compute_step_fft_peak(avg_sig, int(idx[0]), int(idx[-1]), fs)
-            raw_tabular_dfs.append(pd.DataFrame({
-                "sample_id": sample_id,
-                "trial_folder": trial_folder,
-                "time_s": np.round(time_col[idx], 6),
-                "amplitude": np.round(seg_avg, 6),
-                "delta_amplitude": np.round(delta_seg, 6),
-                "fft_amplitude": round(fft_amp_s, 6),
-                "frequency_step_hz": freq_step,
-                "fft_peak_freq_hz": round(fft_freq_s, 2),
-                "position_tof_m": sample_tof_m,
-                "position_true_m": meta["position_true_m"],
-                "position_label": meta["position_label"],
-                "sediment_type": meta["sediment_type"],
-                "blockage_percent": meta["blockage_percent"],
-            }))
 
         for r_idx, col_name in enumerate(rep_cols, 1):
             sig_r = df[col_name].values.astype(np.float64)
@@ -673,14 +642,10 @@ def build_databases(folders: list, baseline_path: str, out_root: str) -> None:
             stft_rows.append(stft_row)
 
     # Write Tabular & STFT Databases
-    print("[3/4] Writing /database/tabular, /database/tabular_raw, and /database/stft_features...")
+    print("[3/4] Writing /database/tabular and /database/stft_features...")
     df_tab = pd.DataFrame(tabular_rows)
     tab_csv_path = os.path.join(tabular_dir, "acoustic_dataset.csv")
     df_tab.to_csv(tab_csv_path, index=False)
-
-    df_tab_raw = pd.concat(raw_tabular_dfs, ignore_index=True)
-    tab_raw_csv_path = os.path.join(tabular_raw_dir, "acoustic_dataset_raw.csv")
-    df_tab_raw.to_csv(tab_raw_csv_path, index=False)
 
     df_stft = pd.DataFrame(stft_rows)
     stft_csv_path = os.path.join(stft_dir, "acoustic_stft_dataset.csv")
@@ -700,7 +665,6 @@ def build_databases(folders: list, baseline_path: str, out_root: str) -> None:
 
     print("\n=== BUILD COMPLETE ===")
     print(f"  Tabular DB     : {tab_csv_path} ({len(df_tab)} rows x {len(df_tab.columns)} cols)")
-    print(f"  Tabular Raw DB : {tab_raw_csv_path} ({len(df_tab_raw)} rows x {len(df_tab_raw.columns)} cols)")
     print(f"  STFT Band DB   : {stft_csv_path} ({len(df_stft)} rows x {len(df_stft.columns)} cols)")
     print(f"  STFT Dashboard : {stft_plot_path}")
 
