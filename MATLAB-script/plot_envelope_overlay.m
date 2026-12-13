@@ -132,8 +132,9 @@ function [outFigPath, fig] = plot_envelope_overlay(inputPaths, domain, taskName)
     end
 
     targetDir = fullfile(OUTPUT_ROOT, domain);
-    if ~exist(targetDir, 'dir'), mkdir(targetDir); end
     outFigPath = fullfile(targetDir, [taskName, '.fig']);
+    outParentDir = fileparts(outFigPath);
+    if ~exist(outParentDir, 'dir'), mkdir(outParentDir); end
 
     %% 3. Ingest Data & Extract Envelopes
     t_base = readtable(baseCsvPath);
@@ -335,6 +336,18 @@ function [outFigPath, fig] = plot_envelope_overlay(inputPaths, domain, taskName)
             'DisplayName', 'Baseline Reference (\Delta E = 0)');
 
         xlim(ax, [0, max(t_s)]);
+        grid(ax, 'minor');
+        ax.XMinorTick = 'on';
+        ax.YMinorTick = 'on';
+        ax.MinorGridLineStyle = ':';
+        ax.MinorGridAlpha = 0.40;
+        try
+            xtickformat(ax, '%.3f');
+            hz = zoom(fig); hz.ActionPostCallback = @AudioAnalyzer.onTimeAxisZoomPan;
+            hp = pan(fig);  hp.ActionPostCallback = @AudioAnalyzer.onTimeAxisZoomPan;
+            AudioAnalyzer.applyFineTimeTicks(ax);
+        catch
+        end
         xlabel(ax, 'Time (s)', 'Color', 'k', 'FontSize', 10.5, 'FontWeight', 'bold');
         ylabel(ax, '\Delta A = A_{test} - A_{base} [FS]', 'Color', 'k', 'FontSize', 10.5, 'FontWeight', 'bold');
         title(ax, sprintf('Differential Amplitude: %s', taskName), ...

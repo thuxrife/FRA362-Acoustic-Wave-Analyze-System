@@ -221,11 +221,28 @@ classdef AudioAnalyzer < handle
             
             header = obj.formatTitle(sprintf('Amplitude vs Time (%s)', xUnit));
             title(header, 'Interpreter', 'none');
-            grid on;
-            xlim([tPlot(1), tPlot(end)]);
+            ax = gca;
+            grid(ax, 'on');
+            grid(ax, 'minor');
+            ax.XMinorTick = 'on';
+            ax.YMinorTick = 'on';
+            ax.GridAlpha = 0.45;
+            ax.MinorGridLineStyle = ':';
+            ax.MinorGridAlpha = 0.40;
+            xlim(ax, [tPlot(1), tPlot(end)]);
+            if ~obj.IsMillisecondScale
+                try
+                    xtickformat(ax, '%.3f');
+                    % Auto-enable 5 ms major / 1 ms minor ticks whenever user zooms/pans in (<= 0.15 s)
+                    hz = zoom(fig); hz.ActionPostCallback = @AudioAnalyzer.onTimeAxisZoomPan;
+                    hp = pan(fig);  hp.ActionPostCallback = @AudioAnalyzer.onTimeAxisZoomPan;
+                    AudioAnalyzer.applyFineTimeTicks(ax);
+                catch
+                end
+            end
 
             if ~isempty(obj.MaxAmplitude)
-                ylim([-obj.MaxAmplitude, obj.MaxAmplitude]);
+                ylim(ax, [-obj.MaxAmplitude, obj.MaxAmplitude]);
             end
 
             if nargin > 1 && ~isempty(outputFilePath)
@@ -1355,6 +1372,51 @@ classdef AudioAnalyzer < handle
     end
 
     methods (Static)
+        function onTimeAxisZoomPan(src, evd)
+            % Serializes cleanly inside saved .fig files (no closure capture)
+            ax = [];
+            try
+                if isprop(evd, 'Axes') || isfield(evd, 'Axes')
+                    ax = evd.Axes;
+                end
+            catch
+            end
+            if isempty(ax)
+                ax = get(src, 'CurrentAxes');
+            end
+            AudioAnalyzer.applyFineTimeTicks(ax);
+        end
+
+        function applyFineTimeTicks(ax)
+            % Adaptive sub-millisecond/millisecond gridlines in seconds [s]
+            if isempty(ax) || ~isvalid(ax), return; end
+            xl = xlim(ax);
+            span = xl(2) - xl(1);
+            if span <= 0.04
+                maj = 0.002; minStep = 0.001;
+            elseif span <= 0.15
+                maj = 0.005; minStep = 0.001;
+            elseif span <= 0.60
+                maj = 0.020; minStep = 0.005;
+            else
+                ax.XTickMode = 'auto';
+                try
+                    ax.XAxis.MinorTickValuesMode = 'auto';
+                catch
+                end
+                return;
+            end
+            tStartMaj = floor(xl(1) / maj) * maj;
+            tEndMaj   = ceil(xl(2) / maj) * maj;
+            xticks(ax, tStartMaj : maj : tEndMaj);
+            try
+                tStartMin = floor(xl(1) / minStep) * minStep;
+                tEndMin   = ceil(xl(2) / minStep) * minStep;
+                ax.XAxis.MinorTickValues = tStartMin : minStep : tEndMin;
+            catch
+            end
+        end
+
         function onMouseMove(src, ~)
             ax = get(src, 'CurrentAxes');
             if isempty(ax), return; end
