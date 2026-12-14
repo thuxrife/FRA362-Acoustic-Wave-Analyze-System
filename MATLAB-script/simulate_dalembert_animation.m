@@ -1,135 +1,418 @@
-function outFiles = simulate_dalembert_animation(scenario, cfg)
-%% Standalone 1D Acoustic d'Alembert Wave Propagation Simulator (.mp4 & .gif)
-% Visualizes 1D plane-wave propagation strictly using the project's
-% first-principles equations (zero external PDE/FDTD solvers, zero audio hardware):
-%   - d'Alembert Solution : p(z,t) = F(z - c*t) + G(z + c*t)
-%   - Characteristic Imp. : Z0 = rho0 * c / S0,  Z1 = Z0 / (1 - alpha)
-%   - Interface Bounds    : R = (Z1 - Z0)/(Z1 + Z0),  T = 1 + R = 2*Z1/(Z1 + Z0)
-%   - Round-Trip & ToF    : t1 = 2*L/c (~12.0 ms),  x = c*dt/2
+function outFiles = simulate_dalembert_animation(mode, cfg)
+%% FRA362 1D Acoustic d'Alembert Wave Propagation Simulator (Standalone MATLAB Tool)
+% Generates synchronized slow-motion GIF animations & preview PNGs strictly
+% using the project's first-principles 1D acoustic equations (zero audio hardware,
+% zero external solvers):
+%   - d'Alembert Solution : p(x,t) = F(x - c*t) + G(x + c*t)
+%   - Characteristic Imp. : Z0 = rho0*c/S0,  Z1 = Z0/(1 - alpha)
+%   - Interface Bounds    : R = (Z1 - Z0)/(Z1 + Z0) = alpha/(2 - alpha)
+%                           T_pass = (1 + R)*(1 - R) = 1 - R^2
+%   - Round-Trip & ToF    : t1 = 2*L/c (~12.02 ms),  x_s = c*dt/2
+%   - Energy Balance      : E_in = E_reflected + E_transmitted + E_absorbed
 %
-% Usage:
-%   simulate_dalembert_animation()               % Default: 'partial_50' (50% Middle)
-%   simulate_dalembert_animation('empty')        % Matched pipe (alpha = 0, R = 0)
-%   simulate_dalembert_animation('solid_100')    % Solid Clay wall (alpha = 0.99)
-%   simulate_dalembert_animation('all')          % Batch-export all 3 scenarios
+% Modes:
+%   simulate_dalembert_animation()                  % Interactive GUI picker (or 'dual_2wave' in batch)
+%   simulate_dalembert_animation('dual_2wave')      % 50% Middle: Pipe + Mic + Lattice | F, G & F+G
+%   simulate_dalembert_animation('compare_porous')  % Side-by-side: Non-Porous Clay vs. Porous (E_absorbed > 0)
+%   simulate_dalembert_animation('empty')           % Matched empty pipe (alpha = 0, R = 0)
+%   simulate_dalembert_animation('solid_100')       % Solid non-porous 100% wall (alpha = 0.99)
+%   simulate_dalembert_animation('all')             % Batch-export both core presentation GIFs
 %
-% Outputs saved to: analyze/simulation/dalembert_<scenario>.{mp4,gif}
+% Outputs saved to: analyze/simulation/
 
     % Anchor to repository root regardless of current directory
     scriptDir = fileparts(mfilename('fullpath'));
     repoRoot  = fileparts(scriptDir);
-    if ~isempty(repoRoot), cd(repoRoot); end
-
-    if nargin < 1 || isempty(scenario)
-        scenario = 'partial_50';
+    if ~isempty(repoRoot) && isfolder(fullfile(repoRoot, 'MATLAB-script'))
+        cd(repoRoot);
+        addpath(scriptDir);
     end
+
     if nargin < 2 || isempty(cfg)
         cfg = struct();
     end
 
-    % Batch mode: run all 3 core scenarios
-    if strcmpi(scenario, 'all')
-        list = {'empty', 'partial_50', 'solid_100'};
-        outFiles = cell(size(list));
-        for idx = 1:numel(list)
-            outFiles{idx} = simulate_dalembert_animation(list{idx}, cfg);
+    % Interactive MATLAB picker when called with no arguments
+    if nargin < 1 || isempty(mode)
+        if usejava('desktop')
+            choices = { ...
+                'Dual-View 2-Wave (50% Middle): Pipe + Mic + Lattice | F, G, F+G', ...
+                'Comparison: Non-Porous (Clay 50%) vs. Porous (E_absorbed > 0)', ...
+                'Batch All Core Presentation GIFs (Dual-View + Comparison)', ...
+                'Empty Pipe (alpha = 0, Matched Baseline)', ...
+                'Solid 100% Wall (alpha = 0.99, Non-Porous)' ...
+            };
+            modeKeys = {'dual_2wave', 'compare_porous', 'all', 'empty', 'solid_100'};
+            [idx, tf] = listdlg( ...
+                'ListString', choices, ...
+                'SelectionMode', 'single', ...
+                'Name', 'FRA362 d''Alembert Acoustic Simulator', ...
+                'PromptString', 'Select simulation scenario to generate (.gif + preview .png):', ...
+                'ListSize', [460, 150]);
+            if ~tf
+                fprintf('[d''Alembert Sim] Cancelled by user.\n');
+                outFiles = struct();
+                return;
+            end
+            mode = modeKeys{idx};
+        else
+            mode = 'dual_2wave';
         end
+    end
+
+    mode = lower(strtrim(char(mode)));
+
+    % Batch mode: generate both core presentation GIFs
+    if strcmp(mode, 'all')
+        outFiles = cell(1, 2);
+        outFiles{1} = simulate_dalembert_animation('dual_2wave', cfg);
+        outFiles{2} = simulate_dalembert_animation('compare_porous', cfg);
         return;
     end
 
-    %% 1. Configurable Physical & Video Parameters (Defaults)
-    p.c           = getOpt(cfg, 'c',           346.0);   % Speed of sound [m/s]
-    p.rho0        = getOpt(cfg, 'rho0',        1.18);    % Air density [kg/m^3]
-    p.L           = getOpt(cfg, 'L',           2.08);    % Effective pipe length [m]
-    p.D           = getOpt(cfg, 'D',           0.090);   % Pipe inner diameter [m]
-    p.f_hz        = getOpt(cfg, 'f_hz',        1000.0);  % Excitation frequency [Hz]
-    p.n_cycles    = getOpt(cfg, 'n_cycles',    2);       % 2-wave burst (matches generate_sound_input.m)
-    p.drive_amp   = getOpt(cfg, 'drive_amp',   0.63);    % Realistic lab drive amplitude (~0.63 FS)
-    p.x_sed       = getOpt(cfg, 'x_sed',       1.04);    % Sediment interface position (Middle) [m]
-    p.R_end       = getOpt(cfg, 'R_end',       -0.55);   % Open pipe end at 1000 Hz (radiation loss into room)
-    p.R_spk       = getOpt(cfg, 'R_spk',       +0.55);   % Speaker baffle at z = 0 (partial absorption/compliance)
-    p.t_max_ms    = getOpt(cfg, 't_max_ms',    36.1);    % 3 round-trips (Primary + Secondary Wave) [ms]
-    p.fps         = getOpt(cfg, 'fps',         30);      % Video frame rate [fps]
-    p.slow_factor = getOpt(cfg, 'slow_factor', 600);     % 600x slow-motion (~21.7 s for 36.1 ms)
-    p.video_sec   = getOpt(cfg, 'video_sec',   (p.t_max_ms / 1000) * p.slow_factor);
-    p.export_mp4  = getOpt(cfg, 'export_mp4',  true);
-    p.export_gif  = getOpt(cfg, 'export_gif',  true);
-    p.save_preview = getOpt(cfg, 'save_preview', true);  % Saves 1 representative PNG frame for report/check
+    %% 1. Shared Physical & Animation Parameters
+    p.c         = getOpt(cfg, 'c',         346.0);   % Speed of sound [m/s]
+    p.rho0      = getOpt(cfg, 'rho0',      1.18);    % Equilibrium air density [kg/m^3]
+    p.L         = getOpt(cfg, 'L',         2.08);    % Pipe length [m]
+    p.D         = getOpt(cfg, 'D',         0.090);   % Pipe inner diameter [m] (90 mm)
+    p.f_hz      = getOpt(cfg, 'f_hz',      1000.0);  % Excitation frequency [Hz]
+    p.n_cycles  = getOpt(cfg, 'n_cycles',  2);       % 2-wave sinusoidal burst (matches lab input)
+    p.drive_amp = getOpt(cfg, 'drive_amp', 0.63);    % Realistic lab drive amplitude [FS]
+    p.x_sed     = getOpt(cfg, 'x_sed',     1.04);    % Sediment interface position (Middle) [m]
+    p.R_end     = getOpt(cfg, 'R_end',     -0.55);   % Open pipe end (radiation loss F_out)
+    p.R_spk     = getOpt(cfg, 'R_spk',     +0.55);   % Speaker baffle reflection at x = 0
+    p.t_max_ms  = getOpt(cfg, 't_max_ms',  36.1);    % Early (0-12 ms) + Late (12-36.1 ms)
+    p.n_frames  = getOpt(cfg, 'n_frames',  260);     % Smooth slow-motion frame count
+    p.fps       = getOpt(cfg, 'fps',       11);      % ~23.6 s playback (~655x slow-motion)
+    p.export_mp4 = getOpt(cfg, 'export_mp4', false); % Optional MP4 export
 
-    % Scenario presets (Area constriction alpha -> Z1 = Z0 / (1 - alpha))
-    switch lower(scenario)
+    p.burst_dur = p.n_cycles / p.f_hz;               % 2.0 ms at 1000 Hz
+    p.t1_ms     = (2.0 * p.L / p.c) * 1000.0;        % 12.02 ms
+    p.t_sed_ms  = (2.0 * p.x_sed / p.c) * 1000.0;    % 6.01 ms
+    p.t_max_s   = p.t_max_ms / 1000.0;
+
+    outDir = fullfile('analyze', 'simulation');
+    if ~isfolder(outDir), mkdir(outDir); end
+
+    %% 2. Dispatch to Requested MATLAB Renderer
+    switch mode
+        case {'dual_2wave', 'partial_50'}
+            outFiles = renderDualView(p, 0.50, 'dalembert_2wave_lattice_50pct', ...
+                '50% Middle (1000 Hz 2-Wave)', outDir);
         case 'empty'
-            alpha = 0.00;
-            scenTitle = 'Empty Pipe (Matched: Z_1 = Z_0, R = 0.00)';
-        case 'partial_50'
-            alpha = 0.50;
-            scenTitle = 'Partial Blockage 50% at Middle (x = 1.04 m)';
+            outFiles = renderDualView(p, 0.00, 'dalembert_2wave_lattice_empty', ...
+                'Empty Pipe (alpha = 0, R = 0)', outDir);
         case 'solid_100'
-            alpha = 0.99;
-            scenTitle = 'Solid Non-Porous 100% Wall at Middle (x = 1.04 m)';
+            outFiles = renderDualView(p, 0.99, 'dalembert_2wave_lattice_100pct', ...
+                'Solid Clay 100% (alpha = 0.99)', outDir);
+        case 'compare_porous'
+            outFiles = renderComparePorous(p, outDir);
         otherwise
-            error('Unknown scenario "%s". Use ''empty'', ''partial_50'', ''solid_100'', or ''all''.', scenario);
+            error('Unknown mode "%s". Use ''dual_2wave'', ''compare_porous'', ''empty'', ''solid_100'', or ''all''.', mode);
+    end
+end
+
+%% ========================================================================
+%  RENDERER 1: Dual-View (Left: Pipe -> Mic -> Lattice | Right: F -> G -> F+G)
+% =========================================================================
+function outFiles = renderDualView(p, alpha, baseName, scenLabel, outDir)
+    Z1_Z0  = 1.0 / (1.0 - alpha);
+    R_fw   = (Z1_Z0 - 1.0) / (Z1_Z0 + 1.0);
+    T_pass = (1.0 + R_fw) * (1.0 - R_fw);   % 1 - R^2
+
+    fprintf('[MATLAB d''Alembert Tool] Mode: %s | alpha=%.2f | R=%+.2f | T_pass=%.2f\n', ...
+            baseName, alpha, R_fw, T_pass);
+
+    [packets, uRays] = tracePackets(p, R_fw, T_pass);
+    fprintf('  -> Traced %d wave packets (%d unique lattice rays).\n', numel(packets), size(uRays, 1));
+
+    xGrid   = linspace(0, p.L, 340);
+    tMicS   = linspace(0, p.t_max_s, 1400);
+    tMicMs  = tMicS * 1000.0;
+    micSig  = buildMicTrace(packets, tMicS, p);
+
+    fig = figure('Name', ['FRA362 MATLAB Simulator - ' baseName], ...
+                 'Color', 'w', 'Position', [40, 40, 1360, 780], 'Visible', 'off');
+    cleanup = onCleanup(@() closeIfValid(fig));
+
+    % Color palette matching presentation purple-academic theme
+    cPurp  = [0.36, 0.13, 0.71];
+    cDarkP = [0.23, 0.03, 0.39];
+    cBlue  = [0.15, 0.39, 0.92];
+    cOrng  = [0.92, 0.35, 0.05];
+    cRed   = [0.86, 0.15, 0.15];
+    cGrn   = [0.09, 0.64, 0.29];
+    cSlate = [0.28, 0.33, 0.41];
+
+    % Main title
+    annotation(fig, 'textbox', [0.02, 0.945, 0.96, 0.045], ...
+        'String', sprintf('1D d''Alembert 2-Wave Simulator (%s, ~655x Slow-Mo): Pipe + Mic + Lattice [Left]  |  F, G & (F+G) [Right]', scenLabel), ...
+        'EdgeColor', 'none', 'HorizontalAlignment', 'center', 'VerticalAlignment', 'middle', ...
+        'FontSize', 12.5, 'FontWeight', 'bold', 'Color', cDarkP);
+
+    % --- LEFT COLUMN AXES ---
+    axPipe = axes('Parent', fig, 'Position', [0.06, 0.78, 0.43, 0.135]);
+    axMic  = axes('Parent', fig, 'Position', [0.06, 0.54, 0.43, 0.185]);
+    axLat  = axes('Parent', fig, 'Position', [0.06, 0.075, 0.43, 0.395]);
+
+    % --- RIGHT COLUMN AXES ---
+    axF    = axes('Parent', fig, 'Position', [0.555, 0.675, 0.42, 0.235]);
+    axG    = axes('Parent', fig, 'Position', [0.555, 0.380, 0.42, 0.235]);
+    axFG   = axes('Parent', fig, 'Position', [0.555, 0.075, 0.42, 0.245]);
+
+    % 1. Left-Top: Physical Pipe Schematic with Live 2-Wave F & G
+    [pipeF, pipeG] = initPipeAxes(axPipe, p, alpha > 0, false, cPurp, cRed, cBlue, cOrng, cSlate, ...
+                                  sprintf('Sediment %.0f%% (x_s = %.2f m)', alpha*100, p.x_sed));
+
+    % 2. Left-Middle: Microphone Recording at x = 0
+    [lineMic, dotMic] = initMicAxes(axMic, tMicMs, micSig, p, cBlue, cGrn, cOrng, cPurp, ...
+                                    'Late Wave (12-36.1 ms): Multi-Bounce', [0.08, 0.50, 0.24]);
+
+    % 3. Left-Bottom: Progressive Space-Time Lattice
+    [dynLines, hCur, scatF, scatG] = initLatticeAxes(axLat, uRays, p, cPurp, cRed, cBlue, cOrng, cGrn, cSlate, true);
+
+    % 4. Right 3 Lanes: F, G, F+G
+    lineF  = initWaveLane(axF,  xGrid, p, 'Lane 1: Forward 2-Wave Burst  F(x - ct)  -->', 'F [FS]',   [-0.85, 0.85], cBlue, cRed, false);
+    lineG  = initWaveLane(axG,  xGrid, p, '<--  Lane 2: Returning 2-Wave Echo  G(x + ct)', 'G [FS]',  [-0.85, 0.85], cOrng, cRed, false);
+    lineFG = initWaveLane(axFG, xGrid, p, 'Total Acoustic Pressure:  p(x, t) = F(x - ct) + G(x + ct)', 'F+G [FS]', [-0.98, 0.98], cPurp, cRed, true);
+
+    timeBadge = text(axFG, p.L * 0.98, 0.80, 't = 0.00 ms', ...
+        'FontSize', 10, 'FontWeight', 'bold', 'Color', cBlue, ...
+        'HorizontalAlignment', 'right', 'VerticalAlignment', 'top', ...
+        'BackgroundColor', [0.94, 0.96, 1.0], 'EdgeColor', cBlue, 'Margin', 3);
+
+    % --- Output Files & Frame Loop ---
+    gifPath  = fullfile(outDir, [baseName '.gif']);
+    prevPath = fullfile(outDir, [baseName '_preview.png']);
+    mp4Path  = fullfile(outDir, [baseName '.mp4']);
+
+    vw = [];
+    if p.export_mp4
+        vw = VideoWriter(mp4Path, 'MPEG-4');
+        vw.FrameRate = p.fps;
+        vw.Quality = 95;
+        open(vw);
     end
 
-    %% 2. First-Principles Acoustic Parameters (Strictly Project Equations)
-    S0   = pi * (p.D^2) / 4;
-    Z0   = p.rho0 * p.c / S0;
-    Z1   = Z0 / (1 - alpha);
-    R_fw   = (Z1 - Z0) / (Z1 + Z0);        % Forward sediment interface (Z0 -> Z1)
-    T_fw   = 1 + R_fw;                     % Pressure continuity at front face: T = 1 + R
-    R_rv   = -R_fw;                        % Reverse sediment interface (Z1 -> Z0)
-    T_rv   = 1 - R_fw;
-    T_pass = T_fw * T_rv;                  % Exact net pass-through: (1 + R)(1 - R) = 1 - R^2
+    tFramesMs  = linspace(0, p.t_max_ms, p.n_frames);
+    [~, prevIdx] = min(abs(tFramesMs - 5.25));
+    delaySec   = 1.0 / p.fps;
 
-    t1_ms    = (2 * p.L / p.c) * 1000;     % 1 pipe round-trip (~12.02 ms)
-    t_sed_ms = (2 * p.x_sed / p.c) * 1000; % 1st sediment echo ToF (~6.01 ms)
-    t_max_s  = p.t_max_ms / 1000;
-    burstDur = p.n_cycles / p.f_hz;        % 2.0 ms at 1000 Hz
+    for idx = 1:p.n_frames
+        tNowMs = tFramesMs(idx);
+        tNowS  = tNowMs / 1000.0;
 
-    fprintf('[d''Alembert Sim] Scenario: %s | alpha=%.2f | Z1/Z0=%.2f | R=%+.2f | T_pass=1-R^2=%.2f | t1=%.2f ms\n', ...
-            scenario, alpha, Z1/Z0, R_fw, T_pass, t1_ms);
+        % Update Lattice progressive rays + moving front dots
+        updateLattice(dynLines, uRays, hCur, scatF, scatG, tNowMs);
 
-    %% 3. Pure d'Alembert Multi-Bounce Wave-Packet Tracing (0 .. 36.1 ms)
-    % Each packet is a 1D traveling wave: amp * burst(t - t0 - dir*(z - z0)/c)
-    %   dir = +1 -> Forward Wave  F(z - c*t)
-    %   dir = -1 -> Backward Wave G(z + c*t)
-    %   zone = 1 -> [0, x_sed],  zone = 2 -> [x_sed, L]
+        % Update Pipe + F, G, F+G
+        [Fnow, Gnow] = evalWavesAtT(packets, xGrid, tNowS, p);
+        set(pipeF,  'YData', Fnow);
+        set(pipeG,  'YData', Gnow);
+        set(lineF,  'YData', Fnow);
+        set(lineG,  'YData', Gnow);
+        set(lineFG, 'YData', Fnow + Gnow);
+        set(timeBadge, 'String', sprintf('t = %5.2f ms', tNowMs));
+
+        % Update Mic trace
+        mIdx = find(tMicMs <= tNowMs, 1, 'last');
+        if isempty(mIdx), mIdx = 1; end
+        set(lineMic, 'XData', tMicMs(1:mIdx), 'YData', micSig(1:mIdx));
+        set(dotMic,  'XData', tMicMs(mIdx),   'YData', micSig(mIdx));
+
+        drawnow limitrate;
+        fr = getframe(fig);
+        im = frame2im(fr);
+
+        if idx == prevIdx
+            imwrite(im, prevPath);
+        end
+        if ~isempty(vw)
+            writeVideo(vw, fr);
+        end
+        [A, map] = rgb2ind(im, 128);
+        if idx == 1
+            imwrite(A, map, gifPath, 'gif', 'LoopCount', Inf, 'DelayTime', delaySec);
+        else
+            imwrite(A, map, gifPath, 'gif', 'WriteMode', 'append', 'DelayTime', delaySec);
+        end
+    end
+
+    if ~isempty(vw), close(vw); end
+    clear cleanup;
+
+    outFiles = struct('gif', gifPath, 'preview', prevPath);
+    if p.export_mp4, outFiles.mp4 = mp4Path; end
+    fprintf('[SUCCESS] Saved MATLAB Simulation:\n  - GIF: %s\n  - PNG: %s\n', gifPath, prevPath);
+end
+
+%% ========================================================================
+%  RENDERER 2: Side-by-Side Non-Porous (Clay 50%) vs. Porous (E_absorbed > 0)
+% =========================================================================
+function outFiles = renderComparePorous(p, outDir)
+    baseName = 'compare_nonporous_vs_porous_50pct';
+    fprintf('[MATLAB d''Alembert Tool] Mode: %s (Side-by-Side Comparison)\n', baseName);
+
+    % Left: Non-Porous Clay 50% (E_absorbed = 0)
+    [pkNP, raysNP] = tracePackets(p, 1.0/3.0, 8.0/9.0);
+    % Right: Porous Leaf/Lava Stone 50% (Conceptual E_absorbed > 0)
+    [pkPO, raysPO] = tracePackets(p, 0.12, 0.55);
+    fprintf('  -> Non-Porous: %d packets (%d rays) | Porous: %d packets (%d rays)\n', ...
+            numel(pkNP), size(raysNP,1), numel(pkPO), size(raysPO,1));
+
+    xGrid  = linspace(0, p.L, 340);
+    tMicS  = linspace(0, p.t_max_s, 1400);
+    tMicMs = tMicS * 1000.0;
+    micNP  = buildMicTrace(pkNP, tMicS, p);
+    micPO  = buildMicTrace(pkPO, tMicS, p);
+
+    fig = figure('Name', 'FRA362 MATLAB Simulator - Non-Porous vs Porous', ...
+                 'Color', 'w', 'Position', [40, 40, 1380, 790], 'Visible', 'off');
+    cleanup = onCleanup(@() closeIfValid(fig));
+
+    cPurp  = [0.36, 0.13, 0.71];
+    cDarkP = [0.23, 0.03, 0.39];
+    cBlue  = [0.15, 0.39, 0.92];
+    cOrng  = [0.92, 0.35, 0.05];
+    cRed   = [0.75, 0.11, 0.11];
+    cGrn   = [0.08, 0.50, 0.24];
+    cSlate = [0.28, 0.33, 0.41];
+
+    annotation(fig, 'textbox', [0.02, 0.945, 0.96, 0.045], ...
+        'String', 'Non-Porous vs. Porous Acoustic Wave Comparison (50% Middle, 1000 Hz 2-Wave Input)', ...
+        'EdgeColor', 'none', 'HorizontalAlignment', 'center', 'VerticalAlignment', 'middle', ...
+        'FontSize', 13, 'FontWeight', 'bold', 'Color', cDarkP);
+
+    hTimeBox = annotation(fig, 'textbox', [0.43, 0.902, 0.14, 0.036], ...
+        'String', 't = 0.00 ms', 'EdgeColor', cBlue, 'BackgroundColor', [0.94, 0.96, 1.0], ...
+        'HorizontalAlignment', 'center', 'VerticalAlignment', 'middle', ...
+        'FontSize', 10.5, 'FontWeight', 'bold', 'Color', cBlue, 'LineWidth', 1.1);
+
+    % Column Headers
+    annotation(fig, 'textbox', [0.04, 0.862, 0.45, 0.035], ...
+        'String', 'Non-Porous: Clay 50%  (E_{absorbed} = 0, R = +0.33, T = 0.89)', ...
+        'EdgeColor', 'none', 'HorizontalAlignment', 'center', 'FontSize', 10.5, 'FontWeight', 'bold', 'Color', cRed);
+    annotation(fig, 'textbox', [0.52, 0.862, 0.45, 0.035], ...
+        'String', 'Porous: Leaf / Lava Stone 50%  (Conceptual E_{absorbed} > 0)', ...
+        'EdgeColor', 'none', 'HorizontalAlignment', 'center', 'FontSize', 10.5, 'FontWeight', 'bold', 'Color', cGrn);
+
+    % Left Column (Non-Porous)
+    axPipeL = axes('Parent', fig, 'Position', [0.055, 0.725, 0.425, 0.125]);
+    axMicL  = axes('Parent', fig, 'Position', [0.055, 0.500, 0.425, 0.175]);
+    axLatL  = axes('Parent', fig, 'Position', [0.055, 0.070, 0.425, 0.365]);
+
+    % Right Column (Porous)
+    axPipeR = axes('Parent', fig, 'Position', [0.545, 0.725, 0.425, 0.125]);
+    axMicR  = axes('Parent', fig, 'Position', [0.545, 0.500, 0.425, 0.175]);
+    axLatR  = axes('Parent', fig, 'Position', [0.545, 0.070, 0.425, 0.365]);
+
+    [pFL, pGL] = initPipeAxes(axPipeL, p, true, false, cPurp, cRed, cBlue, cOrng, cSlate, 'Solid Clay (Non-Porous)');
+    [pFR, pGR] = initPipeAxes(axPipeR, p, true, true,  cPurp, cGrn, cBlue, cOrng, cSlate, 'Porous Sediment (Absorbs)');
+
+    [mLineL, mDotL] = initMicAxes(axMicL, tMicMs, micNP, p, cBlue, cGrn, cOrng, cPurp, ...
+                                  'Late Wave: High Multi-Bounce', cRed);
+    [mLineR, mDotR] = initMicAxes(axMicR, tMicMs, micPO, p, cBlue, cGrn, cOrng, cPurp, ...
+                                  'Late Wave: Damped (E_{absorbed} > 0)', cGrn);
+
+    [dLinesL, hCurL, sFL, sGL] = initLatticeAxes(axLatL, raysNP, p, cPurp, cRed, cBlue, cOrng, cGrn, cSlate, false);
+    [dLinesR, hCurR, sFR, sGR] = initLatticeAxes(axLatR, raysPO, p, cPurp, cGrn, cBlue, cOrng, cGrn, cSlate, false);
+
+    % Summary callout badges inside each Lattice
+    text(axLatL, p.x_sed + 0.05, 20.5, sprintf('Strong reflection\n& multi-bounce\n(High Late Wave)'), ...
+         'FontSize', 8.5, 'FontWeight', 'bold', 'Color', cRed, 'BackgroundColor', [1.0, 0.95, 0.95], ...
+         'EdgeColor', cRed, 'Margin', 3);
+    text(axLatR, p.x_sed + 0.05, 20.5, sprintf('Energy absorbed\nat every pass\n(Rays fade fast!)'), ...
+         'FontSize', 8.5, 'FontWeight', 'bold', 'Color', cGrn, 'BackgroundColor', [0.94, 1.0, 0.95], ...
+         'EdgeColor', cGrn, 'Margin', 3);
+
+    gifPath  = fullfile(outDir, [baseName '.gif']);
+    prevPath = fullfile(outDir, [baseName '_preview.png']);
+    tFramesMs = linspace(0, p.t_max_ms, p.n_frames);
+    [~, prevIdx] = min(abs(tFramesMs - 13.75));
+    delaySec = 1.0 / p.fps;
+
+    for idx = 1:p.n_frames
+        tNowMs = tFramesMs(idx);
+        tNowS  = tNowMs / 1000.0;
+        hTimeBox.String = sprintf('t = %5.2f ms', tNowMs);
+
+        % Update Left (Non-Porous)
+        updateLattice(dLinesL, raysNP, hCurL, sFL, sGL, tNowMs);
+        [FL, GL] = evalWavesAtT(pkNP, xGrid, tNowS, p);
+        set(pFL, 'YData', FL); set(pGL, 'YData', GL);
+
+        % Update Right (Porous)
+        updateLattice(dLinesR, raysPO, hCurR, sFR, sGR, tNowMs);
+        [FR, GR] = evalWavesAtT(pkPO, xGrid, tNowS, p);
+        set(pFR, 'YData', FR); set(pGR, 'YData', GR);
+
+        % Update Mic traces
+        mIdx = find(tMicMs <= tNowMs, 1, 'last');
+        if isempty(mIdx), mIdx = 1; end
+        set(mLineL, 'XData', tMicMs(1:mIdx), 'YData', micNP(1:mIdx));
+        set(mDotL,  'XData', tMicMs(mIdx),   'YData', micNP(mIdx));
+        set(mLineR, 'XData', tMicMs(1:mIdx), 'YData', micPO(1:mIdx));
+        set(mDotR,  'XData', tMicMs(mIdx),   'YData', micPO(mIdx));
+
+        drawnow limitrate;
+        fr = getframe(fig);
+        im = frame2im(fr);
+        if idx == prevIdx
+            imwrite(im, prevPath);
+        end
+        [A, map] = rgb2ind(im, 128);
+        if idx == 1
+            imwrite(A, map, gifPath, 'gif', 'LoopCount', Inf, 'DelayTime', delaySec);
+        else
+            imwrite(A, map, gifPath, 'gif', 'WriteMode', 'append', 'DelayTime', delaySec);
+        end
+    end
+
+    clear cleanup;
+    outFiles = struct('gif', gifPath, 'preview', prevPath);
+    fprintf('[SUCCESS] Saved MATLAB Comparison Simulation:\n  - GIF: %s\n  - PNG: %s\n', gifPath, prevPath);
+end
+
+%% ========================================================================
+%  PHYSICS & PLOTTING HELPER FUNCTIONS
+% =========================================================================
+function [packets, uRays] = tracePackets(p, R_fw, T_pass)
+    R_rv = -R_fw;
     packets = struct('dir', {}, 'zone', {}, 'amp', {}, 't0', {}, 'z0', {});
     queue   = struct('dir', {+1}, 'zone', {1}, 'amp', {p.drive_amp}, 't0', {0.0}, 'z0', {0.0});
+    rawRays = [];  % [x0, t0_ms, x1, t1_ms, dir, amp_norm]
 
-    ampMin = 0.010;
-    qHead  = 1;
+    qHead = 1;
     while qHead <= numel(queue)
         pk = queue(qHead);
         qHead = qHead + 1;
-        if pk.t0 > t_max_s || abs(pk.amp) < ampMin
+        if pk.t0 > p.t_max_s || abs(pk.amp) < 0.009
             continue;
         end
         packets(end+1) = pk; %#ok<AGROW>
+        an = abs(pk.amp) / p.drive_amp;
 
-        % Propagate packet to next boundary inside its zone
         if pk.dir == +1 && pk.zone == 1
-            % Hits sediment interface at z = x_sed
             tHit = pk.t0 + (p.x_sed - pk.z0) / p.c;
-            if tHit <= t_max_s
+            rawRays(end+1, :) = [pk.z0, pk.t0*1000, p.x_sed, tHit*1000, +1, an]; %#ok<AGROW>
+            if tHit <= p.t_max_s
                 if abs(R_fw) > 1e-4
                     queue(end+1) = struct('dir', -1, 'zone', 1, 'amp', pk.amp * R_fw, 't0', tHit, 'z0', p.x_sed); %#ok<AGROW>
                 end
-                % Exact pass-through into downstream pipe: T_pass = (1 + R)(1 - R) = 1 - R^2
                 if abs(T_pass) > 1e-3
                     queue(end+1) = struct('dir', +1, 'zone', 2, 'amp', pk.amp * T_pass, 't0', tHit, 'z0', p.x_sed); %#ok<AGROW>
                 end
             end
         elseif pk.dir == +1 && pk.zone == 2
-            % Hits Open Pipe End at z = L (R_end ~ -0.95)
             tHit = pk.t0 + (p.L - pk.z0) / p.c;
-            if tHit <= t_max_s
+            rawRays(end+1, :) = [pk.z0, pk.t0*1000, p.L, tHit*1000, +1, an]; %#ok<AGROW>
+            if tHit <= p.t_max_s
                 queue(end+1) = struct('dir', -1, 'zone', 2, 'amp', pk.amp * p.R_end, 't0', tHit, 'z0', p.L); %#ok<AGROW>
             end
         elseif pk.dir == -1 && pk.zone == 2
-            % Returns from pipe end and hits sediment interface from right (z = x_sed)
             tHit = pk.t0 + (pk.z0 - p.x_sed) / p.c;
-            if tHit <= t_max_s
+            rawRays(end+1, :) = [pk.z0, pk.t0*1000, p.x_sed, tHit*1000, -1, an]; %#ok<AGROW>
+            if tHit <= p.t_max_s
                 if abs(R_rv) > 1e-4
                     queue(end+1) = struct('dir', +1, 'zone', 2, 'amp', pk.amp * R_rv, 't0', tHit, 'z0', p.x_sed); %#ok<AGROW>
                 end
@@ -138,232 +421,216 @@ function outFiles = simulate_dalembert_animation(scenario, cfg)
                 end
             end
         elseif pk.dir == -1 && pk.zone == 1
-            % Arrives at Microphone / Speaker end (z = 0) and bounces back into Zone 1
             tHit = pk.t0 + (pk.z0 - 0.0) / p.c;
-            if tHit <= t_max_s
+            rawRays(end+1, :) = [pk.z0, pk.t0*1000, 0.0, tHit*1000, -1, an]; %#ok<AGROW>
+            if tHit <= p.t_max_s
                 queue(end+1) = struct('dir', +1, 'zone', 1, 'amp', pk.amp * p.R_spk, 't0', tHit, 'z0', 0.0); %#ok<AGROW>
             end
         end
     end
-    fprintf('  -> Traced %d d''Alembert wave packets over 0..%.1f ms.\n', numel(packets), p.t_max_ms);
 
-    %% 4. Precompute Spatial Grid & Continuous Microphone Trace (z = 0)
-    zGrid  = linspace(0, p.L, 420);
-    inZ1   = (zGrid <= p.x_sed);
-    inZ2   = ~inZ1;
+    % Deduplicate overlapping rays by summing normalized amplitudes
+    keys = [round(rawRays(:,1), 2), round(rawRays(:,2), 1), ...
+            round(rawRays(:,3), 2), round(rawRays(:,4), 1), rawRays(:,5)];
+    [uKeys, ~, ic] = unique(keys, 'rows', 'stable');
+    uRays = zeros(size(uKeys, 1), 6);
+    for r = 1:size(uKeys, 1)
+        uRays(r, 1:5) = uKeys(r, :);
+        uRays(r, 6)   = sum(rawRays(ic == r, 6));
+    end
+end
 
-    tMicGrid = linspace(0, t_max_s, 1800);
-    micSig   = zeros(size(tMicGrid));
+function sig = buildMicTrace(packets, tMicS, p)
+    sig = zeros(size(tMicS));
     for k = 1:numel(packets)
         pk = packets(k);
         if pk.zone == 1
             if pk.dir == +1
-                tau = tMicGrid - pk.t0 - (0.0 - pk.z0) / p.c;
+                tau = tMicS - pk.t0 - (0.0 - pk.z0) / p.c;
             else
-                tau = tMicGrid - pk.t0 - (pk.z0 - 0.0) / p.c;
+                tau = tMicS - pk.t0 - (pk.z0 - 0.0) / p.c;
             end
-            micSig = micSig + pk.amp * evalBurst(tau, p.f_hz, burstDur);
+            sig = sig + pk.amp * evalBurst(tau, p.f_hz, p.burst_dur);
         end
     end
-
-    %% 5. Prepare Output Directory & Writers
-    outDir = fullfile('analyze', 'simulation');
-    if ~exist(outDir, 'dir'), mkdir(outDir); end
-    if abs(p.f_hz - 1000) < 1e-6
-        tag = lower(scenario);
-    else
-        tag = sprintf('%s_%dHz', lower(scenario), round(p.f_hz));
-    end
-    mp4Path = fullfile(outDir, sprintf('dalembert_%s.mp4', tag));
-    gifPath = fullfile(outDir, sprintf('dalembert_%s.gif', tag));
-    pngPath = fullfile(outDir, sprintf('dalembert_%s_preview.png', tag));
-
-    outFiles = struct('mp4', '', 'gif', '', 'preview_png', '');
-    if p.export_mp4
-        vWriter = VideoWriter(mp4Path, 'MPEG-4');
-        vWriter.FrameRate = p.fps;
-        vWriter.Quality   = 95;
-        open(vWriter);
-        outFiles.mp4 = mp4Path;
-    end
-
-    %% 6. Setup 4-Panel White Academic Figure (1280 x 760)
-    fig = figure('Name', ['d''Alembert Simulation — ' scenario], ...
-                 'Color', [1 1 1], ...
-                 'Position', [60, 60, 1280, 760], ...
-                 'Visible', 'off');
-
-    cBlue   = [0.08, 0.40, 0.75];
-    cOrange = [0.90, 0.32, 0.00];
-    cDark   = [0.10, 0.12, 0.16];
-    cRed    = [0.82, 0.14, 0.14];
-    cGrid   = [0.85, 0.87, 0.90];
-
-    % --- Panel 1: Forward Wave F(z - ct) ---
-    ax1 = subplot(4, 1, 1);
-    hold(ax1, 'on'); grid(ax1, 'on');
-    set(ax1, 'Color', [1 1 1], 'GridColor', cGrid, 'FontSize', 10, 'Box', 'on');
-    if alpha > 0
-        patch(ax1, [p.x_sed p.L p.L p.x_sed], [-0.90 -0.90 0.90 0.90], [1.0 0.95 0.90], 'EdgeColor', 'none', 'FaceAlpha', 0.55);
-    end
-    xline(ax1, p.x_sed, '--', 'Color', cRed, 'LineWidth', 1.5);
-    hF = plot(ax1, zGrid, zeros(size(zGrid)), '-', 'Color', cBlue, 'LineWidth', 2.0);
-    ylim(ax1, [-0.90, 0.90]); xlim(ax1, [0, p.L]);
-    ylabel(ax1, 'F [FS]', 'FontWeight', 'bold', 'Color', cBlue);
-    title(ax1, sprintf('1D d''Alembert Wave Propagation — %s   |   f = %.0f Hz, Drive = %.2f FS, Z_1/Z_0 = %.2f, R = %+.2f, T_{pass} = 1-R^2 = %.2f', ...
-          scenTitle, p.f_hz, p.drive_amp, Z1/Z0, R_fw, T_pass), 'FontSize', 11, 'FontWeight', 'bold', 'Color', cDark);
-    text(ax1, 0.02, 0.72, 'Lane 1: Forward Wave F(z - ct)  -->', 'Color', cBlue, 'FontWeight', 'bold', 'FontSize', 9.5);
-    text(ax1, p.x_sed + 0.03, 0.72, sprintf('Sediment Interface (x = %.2f m)', p.x_sed), 'Color', cRed, 'FontWeight', 'bold', 'FontSize', 9);
-    text(ax1, p.L - 0.34, -0.74, sprintf('Open Pipe End (L = %.2f m)', p.L), 'Color', [0.35 0.35 0.35], 'FontSize', 8.5);
-
-    % --- Panel 2: Backward Wave G(z + ct) ---
-    ax2 = subplot(4, 1, 2);
-    hold(ax2, 'on'); grid(ax2, 'on');
-    set(ax2, 'Color', [1 1 1], 'GridColor', cGrid, 'FontSize', 10, 'Box', 'on');
-    if alpha > 0
-        patch(ax2, [p.x_sed p.L p.L p.x_sed], [-0.90 -0.90 0.90 0.90], [1.0 0.95 0.90], 'EdgeColor', 'none', 'FaceAlpha', 0.55);
-    end
-    xline(ax2, p.x_sed, '--', 'Color', cRed, 'LineWidth', 1.5);
-    hG = plot(ax2, zGrid, zeros(size(zGrid)), '-', 'Color', cOrange, 'LineWidth', 2.0);
-    ylim(ax2, [-0.90, 0.90]); xlim(ax2, [0, p.L]);
-    ylabel(ax2, 'G [FS]', 'FontWeight', 'bold', 'Color', cOrange);
-    text(ax2, 0.02, 0.72, '<--  Lane 2: Returning Echo G(z + ct)', 'Color', cOrange, 'FontWeight', 'bold', 'FontSize', 9.5);
-
-    % --- Panel 3: Total Pressure p(z,t) = F + G ---
-    ax3 = subplot(4, 1, 3);
-    hold(ax3, 'on'); grid(ax3, 'on');
-    set(ax3, 'Color', [1 1 1], 'GridColor', cGrid, 'FontSize', 10, 'Box', 'on');
-    if alpha > 0
-        patch(ax3, [p.x_sed p.L p.L p.x_sed], [-1.10 -1.10 1.10 1.10], [1.0 0.95 0.90], 'EdgeColor', 'none', 'FaceAlpha', 0.55);
-    end
-    xline(ax3, p.x_sed, '--', 'Color', cRed, 'LineWidth', 1.5);
-    hP = plot(ax3, zGrid, zeros(size(zGrid)), '-', 'Color', cDark, 'LineWidth', 2.2);
-    ylim(ax3, [-1.10, 1.10]); xlim(ax3, [0, p.L]);
-    xlabel(ax3, 'Pipe Axial Position z [m]', 'FontWeight', 'bold');
-    ylabel(ax3, 'F + G [FS]', 'FontWeight', 'bold', 'Color', cDark);
-    text(ax3, 0.02, 0.88, 'Total Acoustic Pressure  p(z,t) = F(z - ct) + G(z + ct)', 'Color', cDark, 'FontWeight', 'bold', 'FontSize', 9.5);
-    hTimeTxt = text(ax3, p.L - 0.36, 0.88, 't = 0.00 ms', 'FontWeight', 'bold', 'FontSize', 10.5, ...
-                    'Color', cBlue, 'BackgroundColor', [0.95 0.97 1.0], 'EdgeColor', cBlue, 'Margin', 3);
-
-    % --- Panel 4: Live Microphone Trace at z = 0 (Primary & Secondary Waves) ---
-    ax4 = subplot(4, 1, 4);
-    hold(ax4, 'on'); grid(ax4, 'on');
-    set(ax4, 'Color', [1 1 1], 'GridColor', cGrid, 'FontSize', 10, 'Box', 'on');
-    % Shaded Primary Wave (0..12.0 ms) and Secondary Wave (12.0..36.1 ms)
-    patch(ax4, [0 t1_ms t1_ms 0], [-1.05 -1.05 1.05 1.05], [0.88 0.94 1.00], 'EdgeColor', 'none', 'FaceAlpha', 0.55);
-    patch(ax4, [t1_ms p.t_max_ms p.t_max_ms t1_ms], [-1.05 -1.05 1.05 1.05], [0.90 0.98 0.91], 'EdgeColor', 'none', 'FaceAlpha', 0.55);
-    xline(ax4, t1_ms, ':', 'Color', [0.15 0.15 0.15], 'LineWidth', 1.6);
-    if alpha > 0
-        xline(ax4, t_sed_ms, '--', 'Color', cOrange, 'LineWidth', 1.3);
-        text(ax4, t_sed_ms + 0.30, -0.84, sprintf('Group 2 (ToF = %.1f ms)', t_sed_ms), ...
-             'Color', cOrange, 'FontWeight', 'bold', 'FontSize', 8.5);
-    end
-    text(ax4, 0.35, 0.84, sprintf('Primary Wave (0 - %.1f ms)', t1_ms), ...
-         'Color', cBlue, 'FontWeight', 'bold', 'FontSize', 9.5);
-    text(ax4, t1_ms + 0.55, 0.84, sprintf('Secondary Wave (%.1f - %.1f ms): Multi-Bounce Reverberation', t1_ms, p.t_max_ms), ...
-         'Color', [0.10 0.48 0.18], 'FontWeight', 'bold', 'FontSize', 9.5);
-    text(ax4, t1_ms + 0.35, -0.84, sprintf('Group 3: Pipe End (t_1 = %.1f ms)', t1_ms), ...
-         'Color', [0.20 0.20 0.20], 'FontWeight', 'bold', 'FontSize', 8.5);
-
-    % Ghost reference of full waveform + live active trace + playhead
-    plot(ax4, tMicGrid * 1000, micSig, '-', 'Color', [0.75 0.78 0.82], 'LineWidth', 1.0);
-    hMic = plot(ax4, 0, 0, '-', 'Color', cDark, 'LineWidth', 2.0);
-    hDot = plot(ax4, 0, 0, 'o', 'MarkerSize', 7, 'MarkerFaceColor', cBlue, 'MarkerEdgeColor', [1 1 1], 'LineWidth', 1.2);
-    ylim(ax4, [-1.05, 1.05]); xlim(ax4, [0, p.t_max_ms]);
-    xlabel(ax4, 'Time t [ms]  (Slow-Motion Microphone Recording at z = 0)', 'FontWeight', 'bold');
-    ylabel(ax4, 'Mic [FS]', 'FontWeight', 'bold', 'Color', cDark);
-
-    %% 7. Render Animation Frames
-    nFrames = max(30, round(p.fps * p.video_sec));
-    tFrames = linspace(0, t_max_s, nFrames);
-    gifStep = max(1, round(p.fps / 15)); % ~15 fps for compact smooth GIF
-    gifDelay = gifStep / p.fps;
-    gifFirst = true;
-    previewFrameIdx = round(nFrames * 0.55); % ~20 ms (shows Primary + active Secondary Wave)
-
-    for iF = 1:nFrames
-        tNow = tFrames(iF);
-        F_vec = zeros(size(zGrid));
-        G_vec = zeros(size(zGrid));
-
-        for k = 1:numel(packets)
-            pk = packets(k);
-            if pk.zone == 1
-                zMask = inZ1;
-            else
-                zMask = inZ2;
-            end
-            if pk.dir == +1
-                tau = tNow - pk.t0 - (zGrid(zMask) - pk.z0) / p.c;
-                F_vec(zMask) = F_vec(zMask) + pk.amp * evalBurst(tau, p.f_hz, burstDur);
-            else
-                tau = tNow - pk.t0 - (pk.z0 - zGrid(zMask)) / p.c;
-                G_vec(zMask) = G_vec(zMask) + pk.amp * evalBurst(tau, p.f_hz, burstDur);
-            end
-        end
-        P_vec = F_vec + G_vec;
-
-        % Update curves
-        set(hF, 'YData', F_vec);
-        set(hG, 'YData', G_vec);
-        set(hP, 'YData', P_vec);
-        set(hTimeTxt, 'String', sprintf('t = %5.2f ms', tNow * 1000));
-
-        mMask = (tMicGrid <= tNow);
-        tSub  = tMicGrid(mMask) * 1000;
-        ySub  = micSig(mMask);
-        set(hMic, 'XData', tSub, 'YData', ySub);
-        if ~isempty(tSub)
-            set(hDot, 'XData', tSub(end), 'YData', ySub(end));
-        end
-        drawnow limitrate;
-
-        frame = getframe(fig);
-        if p.export_mp4
-            writeVideo(vWriter, frame);
-        end
-        if p.export_gif && (mod(iF - 1, gifStep) == 0 || iF == nFrames)
-            [imInd, cm] = rgb2ind(frame2im(frame), 256);
-            if gifFirst
-                imwrite(imInd, cm, gifPath, 'gif', 'LoopCount', Inf, 'DelayTime', gifDelay);
-                gifFirst = false;
-            else
-                imwrite(imInd, cm, gifPath, 'gif', 'WriteMode', 'append', 'DelayTime', gifDelay);
-            end
-            outFiles.gif = gifPath;
-        end
-        if p.save_preview && iF == previewFrameIdx
-            imwrite(frame2im(frame), pngPath);
-            outFiles.preview_png = pngPath;
-        end
-    end
-
-    if p.export_mp4
-        close(vWriter);
-    end
-    close(fig);
-
-    fprintf('[Success] Saved d''Alembert animation:\n');
-    if ~isempty(outFiles.mp4),         fprintf('  - MP4 : %s\n', outFiles.mp4); end
-    if ~isempty(outFiles.gif),         fprintf('  - GIF : %s\n', outFiles.gif); end
-    if ~isempty(outFiles.preview_png), fprintf('  - PNG : %s\n', outFiles.preview_png); end
 end
 
-%% Helper: Clean 2-Cycle Sinusoidal Burst (Exact 2 full waves — no Hann suppression at leading edge)
-function y = evalBurst(tau, f_hz, dur)
+function [F, G] = evalWavesAtT(packets, xGrid, tS, p)
+    F = zeros(size(xGrid));
+    G = zeros(size(xGrid));
+    inZ1 = (xGrid <= p.x_sed);
+    inZ2 = ~inZ1;
+    for k = 1:numel(packets)
+        pk = packets(k);
+        mask = inZ1;
+        if pk.zone == 2, mask = inZ2; end
+        if pk.dir == +1
+            tau = tS - pk.t0 - (xGrid(mask) - pk.z0) / p.c;
+            F(mask) = F(mask) + pk.amp * evalBurst(tau, p.f_hz, p.burst_dur);
+        else
+            tau = tS - pk.t0 - (pk.z0 - xGrid(mask)) / p.c;
+            G(mask) = G(mask) + pk.amp * evalBurst(tau, p.f_hz, p.burst_dur);
+        end
+    end
+end
+
+function y = evalBurst(tau, f_hz, burstDur)
     y = zeros(size(tau));
-    m = (tau >= 0) & (tau <= dur);
+    m = (tau >= 0.0) & (tau <= burstDur);
     if any(m)
-        tm = tau(m);
-        y(m) = sin(2 * pi * f_hz * tm);
+        y(m) = sin(2.0 * pi * f_hz * tau(m));
     end
 end
 
-%% Helper: Safe struct option getter
-function val = getOpt(s, field, defaultVal)
-    if isstruct(s) && isfield(s, field) && ~isempty(s.(field))
-        val = s.(field);
+function [pF, pG] = initPipeAxes(ax, p, showSed, isPorous, cPurp, cSed, cBlue, cOrng, cSlate, sedLbl)
+    hold(ax, 'on'); axis(ax, 'off');
+    xlim(ax, [-0.08, p.L + 0.08]); ylim(ax, [-0.85, 1.15]);
+    rectangle(ax, 'Position', [0, -0.76, p.L, 1.52], 'FaceColor', [0.97, 0.98, 0.99], 'EdgeColor', [0.20, 0.25, 0.33], 'LineWidth', 1.6);
+    rectangle(ax, 'Position', [-0.07, -0.76, 0.07, 1.52], 'FaceColor', cPurp, 'EdgeColor', [0.23, 0.03, 0.39], 'LineWidth', 1.1);
+    if showSed
+        if ~isPorous
+            patch(ax, [p.x_sed, p.x_sed+0.17, p.x_sed+0.17], [-0.76, -0.76, -0.05], cSed, ...
+                  'FaceAlpha', 0.85, 'EdgeColor', [0.50, 0.11, 0.11], 'LineWidth', 1.2);
+        else
+            patch(ax, [p.x_sed, p.x_sed+0.17, p.x_sed+0.17], [-0.76, -0.76, -0.05], [0.53, 0.94, 0.67], ...
+                  'FaceAlpha', 0.88, 'EdgeColor', cSed, 'LineWidth', 1.2, 'LineStyle', ':');
+        end
+    end
+    plot(ax, [0, p.L], [0, 0], '--', 'Color', [0.78, 0.82, 0.88], 'LineWidth', 0.9);
+    text(ax, 0.0,   0.82, 'Mic (x=0)', 'FontSize', 8.5, 'FontWeight', 'bold', 'Color', cPurp, 'HorizontalAlignment', 'center', 'VerticalAlignment', 'bottom');
+    text(ax, p.x_sed, 0.82, sedLbl,    'FontSize', 8.5, 'FontWeight', 'bold', 'Color', cSed,  'HorizontalAlignment', 'center', 'VerticalAlignment', 'bottom');
+    text(ax, p.L,   0.82, 'End (L)',   'FontSize', 8.5, 'FontWeight', 'bold', 'Color', cSlate,'HorizontalAlignment', 'center', 'VerticalAlignment', 'bottom');
+    xG = linspace(0, p.L, 340);
+    pF = plot(ax, xG, zeros(size(xG)), 'Color', cBlue, 'LineWidth', 2.0);
+    pG = plot(ax, xG, zeros(size(xG)), 'Color', cOrng, 'LineWidth', 2.0);
+end
+
+function [lMic, dMic] = initMicAxes(ax, tMicMs, micSig, p, cBlue, cGrn, cOrng, cPurp, lateTxt, lateCol)
+    hold(ax, 'on'); box(ax, 'on'); grid(ax, 'on');
+    set(ax, 'Color', 'w', 'GridAlpha', 0.22);
+    patch(ax, [0, p.t1_ms, p.t1_ms, 0], [-0.98, -0.98, 0.98, 0.98], cBlue, 'FaceAlpha', 0.06, 'EdgeColor', 'none');
+    patch(ax, [p.t1_ms, p.t_max_ms, p.t_max_ms, p.t1_ms], [-0.98, -0.98, 0.98, 0.98], cGrn, 'FaceAlpha', 0.055, 'EdgeColor', 'none');
+    yline(ax, 0, '-', 'Color', [0.80, 0.84, 0.88], 'LineWidth', 0.8);
+    xline(ax, p.t_sed_ms, '--', 'Color', cOrng, 'LineWidth', 1.3);
+    xline(ax, p.t1_ms,    '--', 'Color', cPurp, 'LineWidth', 1.5);
+    plot(ax, tMicMs, micSig, 'Color', [0.80, 0.84, 0.88], 'LineWidth', 1.1);
+    lMic = plot(ax, tMicMs(1), micSig(1), 'Color', [0.06, 0.09, 0.16], 'LineWidth', 2.0);
+    dMic = plot(ax, tMicMs(1), micSig(1), 'o', 'MarkerFaceColor', cPurp, 'MarkerEdgeColor', 'w', 'MarkerSize', 6.5);
+    text(ax, 0.4, 0.80, 'Early Wave (0-12 ms)', 'FontSize', 8.5, 'FontWeight', 'bold', 'Color', cBlue);
+    text(ax, 12.6, 0.80, lateTxt, 'FontSize', 8.5, 'FontWeight', 'bold', 'Color', lateCol);
+    text(ax, p.t_sed_ms + 0.4, -0.84, 'G1+F2 (6 ms)', 'FontSize', 8.0, 'FontWeight', 'bold', 'Color', cOrng);
+    text(ax, p.t1_ms + 0.4,    -0.84, 'G3 Pipe-End (12 ms)', 'FontSize', 8.0, 'FontWeight', 'bold', 'Color', cPurp);
+    xlim(ax, [0, p.t_max_ms]); ylim(ax, [-0.98, 0.98]);
+    ylabel(ax, 'Mic [FS]', 'FontSize', 9, 'FontWeight', 'bold');
+    xlabel(ax, 'Time t [ms]  (Microphone at x = 0)', 'FontSize', 9, 'FontWeight', 'bold');
+end
+
+function [dynLines, hCur, scatF, scatG] = initLatticeAxes(ax, uRays, p, cPurp, cSed, cBlue, cOrng, cGrn, cSlate, showFullTags)
+    hold(ax, 'on'); box(ax, 'on');
+    set(ax, 'Color', 'w', 'YDir', 'reverse', 'YGrid', 'on', 'GridAlpha', 0.22);
+    patch(ax, [-0.08, p.L+0.08, p.L+0.08, -0.08], [0, 0, p.t1_ms, p.t1_ms], cBlue, 'FaceAlpha', 0.05, 'EdgeColor', 'none');
+    patch(ax, [-0.08, p.L+0.08, p.L+0.08, -0.08], [p.t1_ms, p.t1_ms, p.t_max_ms, p.t_max_ms], cGrn, 'FaceAlpha', 0.045, 'EdgeColor', 'none');
+    xline(ax, 0.0,     '-',  'Color', cPurp,  'LineWidth', 2.0);
+    xline(ax, p.x_sed, '--', 'Color', cSed,   'LineWidth', 1.5);
+    xline(ax, p.L,     ':',  'Color', cSlate, 'LineWidth', 1.5);
+    yline(ax, p.t1_ms, '--', 'Color', cPurp,  'LineWidth', 1.5);
+
+    nR = size(uRays, 1);
+    dynLines = gobjects(nR, 1);
+    for r = 1:nR
+        x0 = uRays(r,1); t0 = uRays(r,2); x1 = uRays(r,3); t1 = uRays(r,4);
+        d  = uRays(r,5); an = uRays(r,6);
+        col = cBlue; if d < 0, col = cOrng; end
+        % Faint future ghost ray
+        plot(ax, [x0, x1], [t0, t1], '-', 'Color', [col, 0.14], 'LineWidth', 0.9);
+        % Dynamic progressive solid ray
+        lw = max(0.8, min(3.8, 0.45 + 3.2 * an));
+        alp = max(0.20, min(0.95, 0.18 + 0.80 * an));
+        dynLines(r) = plot(ax, NaN, NaN, '-', 'Color', [col, alp], 'LineWidth', lw);
+    end
+
+    % Slide-21-matched packet tags
+    addTag(ax, 0.45, 1.3, 'F0', cBlue);
+    addTag(ax, 0.42, 4.7, 'G1', cOrng);
+    addTag(ax, 1.56, 4.7, 'F1', cBlue);
+    addTag(ax, 1.56, 7.7, 'G2', cOrng);
+    if showFullTags
+        addTag(ax, 0.42, 7.7,  'F2', cBlue);
+        addTag(ax, 0.42, 10.7, 'G3', cOrng);
+        addTag(ax, 1.56, 10.7, 'F3', cBlue);
+        text(ax, p.L - 0.04, 1.8,  'Early Wave', 'FontSize', 8.5, 'FontWeight', 'bold', 'Color', cBlue, 'HorizontalAlignment', 'right');
+        text(ax, p.L - 0.04, 13.8, 'Late Wave',  'FontSize', 8.5, 'FontWeight', 'bold', 'Color', cGrn,  'HorizontalAlignment', 'right');
+    end
+
+    hCur  = yline(ax, 0.0, '-', 'Color', [0.06, 0.09, 0.16], 'LineWidth', 1.5);
+    scatF = plot(ax, NaN, NaN, 'o', 'MarkerFaceColor', cBlue, 'MarkerEdgeColor', 'w', 'MarkerSize', 7.0);
+    scatG = plot(ax, NaN, NaN, 'o', 'MarkerFaceColor', cOrng, 'MarkerEdgeColor', 'w', 'MarkerSize', 7.0);
+
+    xlim(ax, [-0.08, p.L + 0.08]); ylim(ax, [-0.4, p.t_max_ms]);
+    xticks(ax, [0, 0.52, 1.04, 1.56, 2.08]);
+    xticklabels(ax, {'0.00', '0.52', '1.04 (x_s)', '1.56', '2.08 (L)'});
+    xlabel(ax, 'Pipe Position x [m]', 'FontSize', 9.5, 'FontWeight', 'bold');
+    ylabel(ax, 'Time t [ms]  (Flows Downward)', 'FontSize', 9.5, 'FontWeight', 'bold');
+end
+
+function addTag(ax, xPos, tPos, txt, col)
+    text(ax, xPos, tPos, txt, 'FontSize', 8.2, 'FontWeight', 'bold', 'Color', col, ...
+         'HorizontalAlignment', 'center', 'VerticalAlignment', 'middle', ...
+         'BackgroundColor', 'w', 'EdgeColor', col, 'Margin', 1.5);
+end
+
+function updateLattice(dynLines, uRays, hCur, scatF, scatG, tNowMs)
+    hCur.Value = tNowMs;
+    xF = []; yF = []; xG = []; yG = [];
+    for r = 1:size(uRays, 1)
+        x0 = uRays(r,1); t0 = uRays(r,2); x1 = uRays(r,3); t1 = uRays(r,4); d = uRays(r,5);
+        if tNowMs <= t0
+            set(dynLines(r), 'XData', NaN, 'YData', NaN);
+        elseif tNowMs >= t1
+            set(dynLines(r), 'XData', [x0, x1], 'YData', [t0, t1]);
+        else
+            frac = (tNowMs - t0) / max(1e-9, (t1 - t0));
+            xc = x0 + frac * (x1 - x0);
+            set(dynLines(r), 'XData', [x0, xc], 'YData', [t0, tNowMs]);
+            if d > 0
+                xF(end+1) = xc; yF(end+1) = tNowMs; %#ok<AGROW>
+            else
+                xG(end+1) = xc; yG(end+1) = tNowMs; %#ok<AGROW>
+            end
+        end
+    end
+    if isempty(xF), set(scatF, 'XData', NaN, 'YData', NaN); else, set(scatF, 'XData', xF, 'YData', yF); end
+    if isempty(xG), set(scatG, 'XData', NaN, 'YData', NaN); else, set(scatG, 'XData', xG, 'YData', yG); end
+end
+
+function hLine = initWaveLane(ax, xGrid, p, titleTxt, yLbl, yLim, col, cRed, showX)
+    hold(ax, 'on'); box(ax, 'on'); grid(ax, 'on');
+    set(ax, 'Color', 'w', 'GridAlpha', 0.22);
+    patch(ax, [p.x_sed, p.L, p.L, p.x_sed], [yLim(1), yLim(1), yLim(2), yLim(2)], ...
+          [0.99, 0.95, 0.78], 'FaceAlpha', 0.30, 'EdgeColor', 'none');
+    xline(ax, p.x_sed, '--', 'Color', cRed, 'LineWidth', 1.4);
+    yline(ax, 0, '-', 'Color', [0.80, 0.84, 0.88], 'LineWidth', 0.8);
+    hLine = plot(ax, xGrid, zeros(size(xGrid)), 'Color', col, 'LineWidth', 2.2);
+    text(ax, 0.03, yLim(2) * 0.84, titleTxt, 'FontSize', 9.2, 'FontWeight', 'bold', 'Color', col);
+    xlim(ax, [0, p.L]); ylim(ax, yLim);
+    ylabel(ax, yLbl, 'FontSize', 9.2, 'FontWeight', 'bold', 'Color', col);
+    if showX
+        xlabel(ax, 'Pipe Axial Position x [m]', 'FontSize', 9.5, 'FontWeight', 'bold');
+    else
+        xticklabels(ax, {});
+    end
+end
+
+function val = getOpt(s, fieldName, defaultVal)
+    if isstruct(s) && isfield(s, fieldName) && ~isempty(s.(fieldName))
+        val = s.(fieldName);
     else
         val = defaultVal;
+    end
+end
+
+function closeIfValid(h)
+    if ~isempty(h) && isvalid(h)
+        close(h);
     end
 end
