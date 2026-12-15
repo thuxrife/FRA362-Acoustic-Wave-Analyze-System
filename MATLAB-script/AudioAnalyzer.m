@@ -1373,7 +1373,15 @@ classdef AudioAnalyzer < handle
 
     methods (Static)
         function onTimeAxisZoomPan(src, evd)
-            % Serializes cleanly inside saved .fig files (no closure capture)
+            % Serializes cleanly inside saved .fig files (updates all linked subplots)
+            fig = ancestor(src, 'figure');
+            if ~isempty(fig) && isvalid(fig)
+                axs = findall(fig, 'Type', 'axes');
+                for k = 1:numel(axs)
+                    AudioAnalyzer.applyFineTimeTicks(axs(k));
+                end
+                return;
+            end
             ax = [];
             try
                 if isprop(evd, 'Axes') || isfield(evd, 'Axes')

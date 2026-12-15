@@ -259,21 +259,25 @@ function [outFigPath, fig] = plot_envelope_overlay(inputPaths, domain, taskName)
         end
     end
 
-    %% 5. Render Standalone Single-Graph Figure
+    %% 5. Render Figure (Frequency: Single Overlay | Amplitude: Stacked N x 1 Subplots)
+    figH = 680;
+    if ~contains(domain, 'freq') && numTests > 1
+        figH = min(940, max(620, 210 * numTests + 110));
+    end
     fig = figure('Name', sprintf('Acoustic Envelope [%s] - %s', upper(domain), taskName), ...
         'NumberTitle', 'off', ...
         'Color', 'w', ...
-        'Position', [120, 80, 1080, 680], ...
+        'Position', [100, 45, 1180, figH], ...
         'Visible', 'on');
 
-    ax = axes('Parent', fig, 'Units', 'normalized', ...
-        'Position', [0.08, 0.12, 0.88, 0.80], ...
-        'Color', 'w', 'XColor', 'k', 'YColor', 'k', ...
-        'LineWidth', 1.0, 'Box', 'on', ...
-        'GridColor', [0.85, 0.85, 0.85], 'GridAlpha', 0.8);
-    grid(ax, 'on'); hold(ax, 'on');
-
     if contains(domain, 'freq')
+        ax = axes('Parent', fig, 'Units', 'normalized', ...
+            'Position', [0.08, 0.12, 0.88, 0.80], ...
+            'Color', 'w', 'XColor', 'k', 'YColor', 'k', ...
+            'LineWidth', 1.0, 'Box', 'on', ...
+            'GridColor', [0.85, 0.85, 0.85], 'GridAlpha', 0.8);
+        grid(ax, 'on'); hold(ax, 'on');
+
         % Frequency Spectrum of Envelope Energy (dB) across 16 steps
         freqs = 300:100:1800;
         nSteps = length(freqs);
@@ -309,7 +313,7 @@ function [outFigPath, fig] = plot_envelope_overlay(inputPaths, domain, taskName)
                 'MarkerEdgeColor', 'k', 'DisplayName', legendLabels{k});
         end
 
-        f_cutoff = 0.586 * 346.0 / 0.10;
+        f_cutoff = 0.586 * 346.0 / 0.09;
         xline(ax, f_cutoff, '--', sprintf('Cut-Off: %.0f Hz', f_cutoff), ...
             'Color', [0.35, 0.35, 0.35], 'LineWidth', 1.1, 'LabelVerticalAlignment', 'top', ...
             'LabelColor', 'k');
@@ -323,37 +327,109 @@ function [outFigPath, fig] = plot_envelope_overlay(inputPaths, domain, taskName)
         legend(ax, 'Location', 'southwest', 'Color', 'w', 'TextColor', 'k', ...
             'EdgeColor', [0.75, 0.75, 0.75], 'Interpreter', 'none');
     else
-        % Amplitude Domain: Continuous Differential Envelope \Delta E(t)
-        plotLines = gobjects(1, numTests);
-        for k = 1:numTests
-            c = plotColors(k, :);
-            ls = plotLineStyles{k};
-            plotLines(k) = plot(ax, t_s, d_envs{k}, 'LineStyle', ls, 'Color', c, ...
-                'LineWidth', 1.3, 'DisplayName', legendLabels{k});
+        % Amplitude Domain: Stacked N x 1 Synchronized Differential Analytic Envelope \Delta E(t)
+        % Detect Step Start timestamps (300..1800 Hz) from Baseline Step_ID
+        stepStartTimes = [];
+        stepFreqLabels = {};
+        if ismember('Step_ID', t_base.Properties.VariableNames)
+            sIds = t_base.Step_ID(1:minLen);
+            for s = 1:16
+                idxS = find(sIds == s, 1, 'first');
+                if ~isempty(idxS)
+                    stepStartTimes(end+1) = t_s(idxS); %#ok<AGROW>
+                    stepFreqLabels{end+1} = sprintf('%d Hz', 300 + 100*(s-1)); %#ok<AGROW>
+                end
+            end
         end
 
-        yline(ax, 0, '--', 'Color', [0.35, 0.35, 0.35], 'LineWidth', 1.0, ...
-            'DisplayName', 'Baseline Reference (\Delta E = 0)');
+        % Compute unified symmetric Y-limit across all rows for 1:1 visual comparison
+        maxAbsVal = 0.1;
+        for k = 1:numTests
+            maxAbsVal = max(maxAbsVal, max(abs(d_envs{k})));
+        end
+        yLimShared = [-maxAbsVal * 1.12, maxAbsVal * 1.12];
 
-        xlim(ax, [0, max(t_s)]);
-        grid(ax, 'minor');
-        ax.XMinorTick = 'on';
-        ax.YMinorTick = 'on';
-        ax.MinorGridLineStyle = ':';
-        ax.MinorGridAlpha = 0.40;
+        % Compute clean vertical positions for numTests stacked rows
+        topMargin = 0.085;
+        botMargin = 0.085;
+        gapY      = 0.045;
+        if numTests == 1
+            gapY = 0;
+        end
+        availH = 1.0 - topMargin - botMargin - gapY * (numTests - 1);
+        rowH   = availH / numTests;
+
+        allAxes = gobjects(1, numTests);
+        for k = 1:numTests
+            yBottom = 1.0 - topMargin - k * rowH - (k - 1) * gapY;
+            axk = axes('Parent', fig, 'Units', 'normalized', ...
+                'Position', [0.08, yBottom, 0.89, rowH], ...
+                'Color', 'w', 'XColor', 'k', 'YColor', 'k', ...
+                'LineWidth', 1.0, 'Box', 'on', ...
+                'GridColor', [0.75, 0.75, 0.78], 'GridAlpha', 0.22);
+            hold(axk, 'on');
+            grid(axk, 'on');
+            axk.XMinorGrid = 'on';
+            axk.YMinorGrid = 'off';
+            axk.XMinorTick = 'on';
+            axk.YMinorTick = 'off';
+            axk.MinorGridColor = [0.75, 0.75, 0.78];
+            axk.MinorGridLineStyle = ':';
+            axk.MinorGridAlpha = 0.15;
+
+            % Thin red dashed vertical Step-Start markers across every row
+            for s = 1:numel(stepStartTimes)
+                if k == 1
+                    xline(axk, stepStartTimes(s), '--', stepFreqLabels{s}, ...
+                        'Color', [0.85, 0.15, 0.15], 'LineWidth', 1.1, ...
+                        'LabelVerticalAlignment', 'top', 'LabelHorizontalAlignment', 'right', ...
+                        'LabelOrientation', 'horizontal', 'FontSize', 8.2);
+                else
+                    xline(axk, stepStartTimes(s), '--', ...
+                        'Color', [0.85, 0.15, 0.15], 'LineWidth', 1.1);
+                end
+            end
+
+            yline(axk, 0, '--', 'Color', [0.35, 0.35, 0.35], 'LineWidth', 0.9);
+
+            c = plotColors(k, :);
+            plot(axk, t_s, d_envs{k}, '-', 'Color', c, 'LineWidth', 1.35, ...
+                 'DisplayName', legendLabels{k});
+
+            xlim(axk, [0, max(t_s)]);
+            ylim(axk, yLimShared);
+            try
+                xtickformat(axk, '%.3f');
+            catch
+            end
+
+            title(axk, legendLabels{k}, 'Color', c, 'FontSize', 10.5, ...
+                  'FontWeight', 'bold', 'Interpreter', 'none');
+            ylabel(axk, '\Delta E [FS]', 'Color', 'k', 'FontSize', 9.5, 'FontWeight', 'bold');
+            if k == numTests
+                xlabel(axk, 'Time (s)  [Red dashed lines = Step Start (300-1800 Hz)]', ...
+                       'Color', 'k', 'FontSize', 10.5, 'FontWeight', 'bold');
+            end
+            allAxes(k) = axk;
+        end
+
+        % Overall figure title
+        annotation(fig, 'textbox', [0.05, 0.945, 0.90, 0.045], ...
+            'String', sprintf('Differential Analytic Envelope (dE = E_test - E_base): %s', taskName), ...
+            'EdgeColor', 'none', 'HorizontalAlignment', 'center', 'VerticalAlignment', 'middle', ...
+            'FontSize', 11.5, 'FontWeight', 'bold', 'Color', 'k', 'Interpreter', 'none');
+
+        if numTests > 1
+            linkaxes(allAxes, 'x');
+        end
         try
-            xtickformat(ax, '%.3f');
             hz = zoom(fig); hz.ActionPostCallback = @AudioAnalyzer.onTimeAxisZoomPan;
             hp = pan(fig);  hp.ActionPostCallback = @AudioAnalyzer.onTimeAxisZoomPan;
-            AudioAnalyzer.applyFineTimeTicks(ax);
+            for k = 1:numTests
+                AudioAnalyzer.applyFineTimeTicks(allAxes(k));
+            end
         catch
         end
-        xlabel(ax, 'Time (s)', 'Color', 'k', 'FontSize', 10.5, 'FontWeight', 'bold');
-        ylabel(ax, '\Delta A = A_{test} - A_{base} [FS]', 'Color', 'k', 'FontSize', 10.5, 'FontWeight', 'bold');
-        title(ax, sprintf('Differential Amplitude: %s', taskName), ...
-            'Color', 'k', 'FontSize', 11.5, 'FontWeight', 'bold', 'Interpreter', 'none');
-        legend(ax, 'Location', 'northeast', 'Color', 'w', 'TextColor', 'k', ...
-            'EdgeColor', [0.75, 0.75, 0.75], 'Interpreter', 'none');
     end
 
     pan(fig, 'on');

@@ -167,8 +167,9 @@ function [outFigPath, fig] = plot_acoustic_reflex_map(inputPaths, taskName)
     end
 
     targetDir = outRoot;
-    if ~exist(targetDir, 'dir'), mkdir(targetDir); end
     outFigPath = fullfile(targetDir, [taskDirName, '.fig']);
+    outParentDir = fileparts(outFigPath);
+    if ~exist(outParentDir, 'dir'), mkdir(outParentDir); end
 
     %% 4. Ingest Data & Compute Differential Analytic Signal Envelopes
     t_base = readtable(baseCsvPath);
@@ -187,10 +188,10 @@ function [outFigPath, fig] = plot_acoustic_reflex_map(inputPaths, taskName)
         d_envs{k} = abs(hilbert(tTables{k}.Amp_Avg(1:minLen))) - env_base;
     end
 
-    %% 5. Build 16-Step Synchronized Time-of-Flight Matrices
+    %% 5. Build 16-Step Synchronized Time-of-Flight Matrices (Full Early + Late: -1..36.5 ms)
     freqs = 300:100:1800;
     nSteps = length(freqs);
-    tof_ms = linspace(-1.0, 17.0, round(0.018 * fs));
+    tof_ms = linspace(-1.0, 36.5, round(0.0375 * fs));
     stepMatrices = cell(1, numTests);
     stepOnsets = zeros(1, nSteps);
     stepTimes = zeros(1, nSteps);
@@ -222,7 +223,7 @@ function [outFigPath, fig] = plot_acoustic_reflex_map(inputPaths, taskName)
             [~, rel_b] = max(abs(t_base.Amp_Avg(w1_b:w2_b))); pk_b = w1_b + rel_b - 1;
             [~, rel_t] = max(abs(t_curr.Amp_Avg(w1_t:w2_t))); pk_t = w1_t + rel_t - 1;
 
-            nP = round(0.001 * fs); nF = round(0.017 * fs);
+            nP = round(0.001 * fs); nF = round(0.0365 * fs);
             s_b = t_base.Amp_Avg(max(1, pk_b - nP) : min(height(t_base), pk_b + nF - 1));
             s_t = t_curr.Amp_Avg(max(1, pk_t - nP) : min(height(t_curr), pk_t + nF - 1));
 
@@ -344,70 +345,29 @@ function [outFigPath, fig] = plot_acoustic_reflex_map(inputPaths, taskName)
     %% 7. Custom Smooth Purple-to-Yellow Colormap
     cmPurpleYellow = getPurpleYellowColormap(256);
 
-    %% 8. Render Publication-Standard White-Background Figure
+    %% 8. Render Clean Heatmap-Only White-Background Figure (0..36.1 ms Early + Late Wave)
     fig = figure('Name', sprintf('Acoustic Reflex Map: %s', taskDirName), ...
                  'NumberTitle', 'off', ...
                  'Color', 'w', ...
-                 'Position', [50, 40, 1300, 840], ...
+                 'Position', [50, 80, 1340, 520], ...
                  'Visible', 'on');
 
-    % --- TOP PANEL: Full 8.0-Second Continuous Differential Timeline ---
-    axTop = subplot('Position', [0.07, 0.60, 0.85, 0.34], 'Parent', fig);
-    set(axTop, 'Color', 'w', ...
-               'XColor', 'k', 'YColor', 'k', ...
-               'LineWidth', 1.0, 'Box', 'on', ...
-               'GridColor', [0.85, 0.85, 0.85], 'GridAlpha', 0.8);
-    hold(axTop, 'on'); grid(axTop, 'on');
+    annotation(fig, 'textbox', [0.04, 0.92, 0.90, 0.06], ...
+        'String', sprintf('2D Time-Frequency Differential Map (Early 0-12 ms | Late 12-36.1 ms): %s', taskDirName), ...
+        'EdgeColor', 'none', 'HorizontalAlignment', 'center', 'VerticalAlignment', 'middle', ...
+        'FontSize', 12, 'FontWeight', 'bold', 'Color', [0.23, 0.03, 0.39], 'Interpreter', 'none');
 
-    topLines = gobjects(1, numTests);
-    for k = 1:numTests
-        c = plotColors(k, :);
-        ls = plotLineStyles{k};
-        topLines(k) = plot(axTop, t_s, d_envs{k}, 'LineStyle', ls, 'Color', c, ...
-            'LineWidth', 1.3, 'DisplayName', legendLabels{k});
-    end
-
-    % Baseline 0 reference line
-    yline(axTop, 0, '--', 'Color', [0.35, 0.35, 0.35], 'LineWidth', 1.0, 'HandleVisibility', 'off');
-
-    % Step frequency boundary demarcations
-    maxEnvVal = 0.55; minEnvVal = -0.45;
-    for k = 1:numTests
-        maxEnvVal = max(maxEnvVal, max(d_envs{k}));
-        minEnvVal = min(minEnvVal, min(d_envs{k}));
-    end
-    yTopMax = ceil((maxEnvVal + 0.08) * 10) / 10;
-    yTopMin = floor((minEnvVal - 0.05) * 10) / 10;
-    ylim(axTop, [yTopMin, yTopMax]);
-    xlim(axTop, [0, max(t_s)]);
-
-    for s = 1:nSteps
-        xline(axTop, stepTimes(s), ':', 'Color', [0.75, 0.75, 0.75], 'LineWidth', 0.8, 'HandleVisibility', 'off');
-        text(axTop, stepTimes(s) + 0.03, yTopMax - 0.04 * (yTopMax - yTopMin), ...
-            sprintf('%d Hz', freqs(s)), 'Color', [0.35, 0.35, 0.35], 'FontSize', 7.5, ...
-            'HorizontalAlignment', 'left', 'VerticalAlignment', 'top', 'HandleVisibility', 'off');
-    end
-
-    xlabel(axTop, 'Time (s)', 'Color', 'k', 'FontSize', 10.5, 'FontWeight', 'bold');
-    ylabel(axTop, '\Delta A = A_{test} - A_{base} [FS]', 'Color', 'k', 'FontSize', 10.5, 'FontWeight', 'bold');
-    title(axTop, '1. Continuous Differential Amplitude: \Delta A(t) = A_{test}(t) - A_{base}(t) [FS]', ...
-          'Color', 'k', 'FontSize', 11.5, 'FontWeight', 'bold', 'Interpreter', 'tex');
-
-    lgdTop = legend(axTop, topLines, legendLabels, 'Location', 'northeast', ...
-        'Color', 'w', 'TextColor', 'k', 'EdgeColor', [0.75, 0.75, 0.75], 'Interpreter', 'none');
-    set(lgdTop, 'FontSize', 8.5);
-
-    % --- BOTTOM SECTION: Synchronized Time-of-Flight Spectrogram Heatmaps ---
+    % --- Synchronized Full-Height Time-of-Flight Heatmaps (0..36.1 ms) ---
     axHeatmaps = gobjects(1, numTests);
     v = 346.0; % Speed of sound in m/s
 
-    leftMargin = 0.07;
-    rightMargin = 0.91;
+    leftMargin = 0.065;
+    rightMargin = 0.915;
     totalW = rightMargin - leftMargin;
-    gapW = 0.02;
+    gapW = 0.018;
     subplotW = (totalW - (numTests - 1) * gapW) / numTests;
-    hmBottom = 0.12;
-    hmHeight = 0.38;
+    hmBottom = 0.13;
+    hmHeight = 0.72;
 
     for k = 1:numTests
         axPos = [leftMargin + (k - 1) * (subplotW + gapW), hmBottom, subplotW, hmHeight];
@@ -416,7 +376,7 @@ function [outFigPath, fig] = plot_acoustic_reflex_map(inputPaths, taskName)
 
         imagesc(axHm, tof_ms, 1:nSteps, stepMatrices{k});
         colormap(axHm, cmPurpleYellow);
-        clim(axHm, [-0.20, 0.45]);
+        clim(axHm, [-0.25, 0.35]);
 
         set(axHm, 'YDir', 'normal', ...
                   'Color', 'w', ...
@@ -424,10 +384,12 @@ function [outFigPath, fig] = plot_acoustic_reflex_map(inputPaths, taskName)
                   'LineWidth', 1.0, 'Box', 'on', ...
                   'GridColor', [0.85, 0.85, 0.85]);
 
-        xlabel(axHm, 'Time-of-Flight \Delta t [ms]', 'Color', 'k', 'FontSize', 10, 'FontWeight', 'bold');
+        xlim(axHm, [-0.5, 36.1]);
+        xticks(axHm, [0, 6, 12, 18, 24, 30, 36]);
+        xlabel(axHm, 'Time \Delta t [ms]', 'Color', 'k', 'FontSize', 9.8, 'FontWeight', 'bold');
 
         cleanTitle = legendLabels{k};
-        title(axHm, cleanTitle, 'Color', 'k', 'FontSize', 10.5, 'FontWeight', 'bold', 'Interpreter', 'none');
+        title(axHm, cleanTitle, 'Color', 'k', 'FontSize', 10.2, 'FontWeight', 'bold', 'Interpreter', 'none');
 
         if k == 1
             set(axHm, 'YTick', 1:nSteps, 'YTickLabel', cellstr(num2str(freqs', '%d Hz')));
@@ -436,25 +398,11 @@ function [outFigPath, fig] = plot_acoustic_reflex_map(inputPaths, taskName)
             set(axHm, 'YTick', []);
         end
 
-        % Direct pulse guide (Delta t = 0 ms)
-        xline(axHm, 0.0, 'Color', [0.20, 0.75, 0.35], 'LineStyle', '--', 'LineWidth', 1.1);
-
-        % Detect dominant reflection ridge in [3.0, 12.0] ms
-        zoneMask = (tof_ms >= 3.0) & (tof_ms <= 12.0);
-        meanEchoProfile = mean(stepMatrices{k}(:, zoneMask), 1);
-        [~, maxSubIdx] = max(meanEchoProfile);
-        zoneTimes = tof_ms(zoneMask);
-        peakEchoTime = zoneTimes(maxSubIdx);
-        calcDist = v * (peakEchoTime * 0.001) / 2.0;
-
-        % Mark vertical ridge and distance annotation
-        xline(axHm, peakEchoTime, 'Color', [1, 1, 1], 'LineWidth', 1.6);
-        text(axHm, peakEchoTime, 15.6, sprintf('x \\approx %.2f m\n(\\Delta t = %.1f ms)', calcDist, peakEchoTime), ...
-             'Color', 'k', 'FontSize', 8, 'FontWeight', 'bold', 'HorizontalAlignment', 'center', ...
-             'BackgroundColor', [1, 1, 1, 0.85], 'EdgeColor', [0.6, 0.6, 0.6], 'Margin', 2);
-
-        % Far end pipe blockage zone (~14 ms)
-        xline(axHm, 14.0, 'Color', [0.35, 0.55, 0.90], 'LineStyle', ':', 'LineWidth', 1.0);
+        % Direct pulse guide (0 ms) & Early/Late boundary (12.0 ms)
+        xline(axHm, 0.0,  'Color', [0.20, 0.80, 0.35], 'LineStyle', '--', 'LineWidth', 1.1);
+        xline(axHm, 12.0, 'Color', [0.30, 0.90, 1.00], 'LineStyle', '--', 'LineWidth', 1.6);
+        text(axHm, 6.0,  16.1, 'Early', 'Color', 'w', 'FontSize', 8.2, 'FontWeight', 'bold', 'HorizontalAlignment', 'center');
+        text(axHm, 24.0, 16.1, 'Late Wave (12-36.1 ms)', 'Color', [0.75, 0.98, 1.0], 'FontSize', 8.2, 'FontWeight', 'bold', 'HorizontalAlignment', 'center');
     end
 
     % Colorbar with explicit scientific units and labels

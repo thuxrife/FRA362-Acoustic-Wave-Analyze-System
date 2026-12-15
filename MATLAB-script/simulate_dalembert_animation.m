@@ -265,6 +265,8 @@ function outFiles = renderComparePorous(p, outDir)
     tMicMs = tMicS * 1000.0;
     micNP  = buildMicTrace(pkNP, tMicS, p);
     micPO  = buildMicTrace(pkPO, tMicS, p);
+    envNP  = abs(hilbert(micNP));
+    envPO  = abs(hilbert(micPO));
 
     fig = figure('Name', 'FRA362 MATLAB Simulator - Non-Porous vs Porous', ...
                  'Color', 'w', 'Position', [40, 40, 1380, 790], 'Visible', 'off');
@@ -314,6 +316,14 @@ function outFiles = renderComparePorous(p, outDir)
     [mLineR, mDotR] = initMicAxes(axMicR, tMicMs, micPO, p, cBlue, cGrn, cOrng, cPurp, ...
                                   'Late Wave: Damped (E_{absorbed} > 0)', cGrn);
 
+    % Overlay Hilbert Analytic Envelope E(t) on both Mic panels
+    eLineL = plot(axMicL, tMicMs(1), envNP(1), '-', 'Color', [0.85, 0.12, 0.45], 'LineWidth', 2.2);
+    eLineR = plot(axMicR, tMicMs(1), envPO(1), '-', 'Color', [0.85, 0.12, 0.45], 'LineWidth', 2.2);
+    text(axMicL, p.t_max_ms - 0.5, -0.84, '— Hilbert Envelope E(t)', 'FontSize', 7.8, 'FontWeight', 'bold', ...
+         'Color', [0.85, 0.12, 0.45], 'HorizontalAlignment', 'right');
+    text(axMicR, p.t_max_ms - 0.5, -0.84, '— Hilbert Envelope E(t)', 'FontSize', 7.8, 'FontWeight', 'bold', ...
+         'Color', [0.85, 0.12, 0.45], 'HorizontalAlignment', 'right');
+
     [dLinesL, hCurL, sFL, sGL] = initLatticeAxes(axLatL, raysNP, p, cPurp, cRed, cBlue, cOrng, cGrn, cSlate, false);
     [dLinesR, hCurR, sFR, sGR] = initLatticeAxes(axLatR, raysPO, p, cPurp, cGrn, cBlue, cOrng, cGrn, cSlate, false);
 
@@ -346,13 +356,15 @@ function outFiles = renderComparePorous(p, outDir)
         [FR, GR] = evalWavesAtT(pkPO, xGrid, tNowS, p);
         set(pFR, 'YData', FR); set(pGR, 'YData', GR);
 
-        % Update Mic traces
+        % Update Mic traces + Hilbert Analytic Envelope E(t)
         mIdx = find(tMicMs <= tNowMs, 1, 'last');
         if isempty(mIdx), mIdx = 1; end
         set(mLineL, 'XData', tMicMs(1:mIdx), 'YData', micNP(1:mIdx));
-        set(mDotL,  'XData', tMicMs(mIdx),   'YData', micNP(mIdx));
+        set(eLineL, 'XData', tMicMs(1:mIdx), 'YData', envNP(1:mIdx));
+        set(mDotL,  'XData', tMicMs(mIdx),   'YData', envNP(mIdx));
         set(mLineR, 'XData', tMicMs(1:mIdx), 'YData', micPO(1:mIdx));
-        set(mDotR,  'XData', tMicMs(mIdx),   'YData', micPO(mIdx));
+        set(eLineR, 'XData', tMicMs(1:mIdx), 'YData', envPO(1:mIdx));
+        set(mDotR,  'XData', tMicMs(mIdx),   'YData', envPO(mIdx));
 
         drawnow limitrate;
         fr = getframe(fig);
@@ -488,11 +500,13 @@ function [pF, pG] = initPipeAxes(ax, p, showSed, isPorous, cPurp, cSed, cBlue, c
     rectangle(ax, 'Position', [0, -0.76, p.L, 1.52], 'FaceColor', [0.97, 0.98, 0.99], 'EdgeColor', [0.20, 0.25, 0.33], 'LineWidth', 1.6);
     rectangle(ax, 'Position', [-0.07, -0.76, 0.07, 1.52], 'FaceColor', cPurp, 'EdgeColor', [0.23, 0.03, 0.39], 'LineWidth', 1.1);
     if showSed
+        % 50-degree steeper incline wedge geometry
+        wBase = 0.095;
         if ~isPorous
-            patch(ax, [p.x_sed, p.x_sed+0.17, p.x_sed+0.17], [-0.76, -0.76, -0.05], cSed, ...
+            patch(ax, [p.x_sed, p.x_sed+wBase, p.x_sed+wBase], [-0.76, -0.76, 0.02], cSed, ...
                   'FaceAlpha', 0.85, 'EdgeColor', [0.50, 0.11, 0.11], 'LineWidth', 1.2);
         else
-            patch(ax, [p.x_sed, p.x_sed+0.17, p.x_sed+0.17], [-0.76, -0.76, -0.05], [0.53, 0.94, 0.67], ...
+            patch(ax, [p.x_sed, p.x_sed+wBase, p.x_sed+wBase], [-0.76, -0.76, 0.02], [0.53, 0.94, 0.67], ...
                   'FaceAlpha', 0.88, 'EdgeColor', cSed, 'LineWidth', 1.2, 'LineStyle', ':');
         end
     end
